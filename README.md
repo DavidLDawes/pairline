@@ -1,0 +1,65 @@
+# Pairline
+
+Private, end-to-end encrypted messaging between phones you pair in person.
+
+Two phones on the same Wi-Fi pair by scanning a QR code. After that they talk
+directly over the local network using the [Noise Protocol
+Framework](https://noiseprotocol.org/), with no accounts and no servers.
+Internet connections, calls and optional offline delivery come in later phases.
+
+> **Status:** early development (phase 1). The Rust protocol core works and is
+> tested; the Android app is a skeleton. Not ready for real use, and not yet
+> security-reviewed.
+
+## Layout
+
+```
+proto/            Wire messages (envelope.proto), shared by everything
+core/             Rust workspace: the protocol core
+  crates/p2p-core     Sans-IO protocol: keys, framing, pairing, sessions
+  crates/p2p-ffi      UniFFI bindings (Kotlin now, Swift later)
+  crates/p2p-testkit  In-memory end-to-end tests
+  fuzz/               cargo-fuzz targets (nightly)
+  deny.toml           Dependency licence and advisory policy
+android/          Android app (Kotlin, Jetpack Compose)
+  app/                UI; build flavours `play` and `foss`
+  core-bindings/      Generated Kotlin bindings + native libraries
+  data/               Encrypted storage and Keystore key wrapping
+  net/                Sockets, discovery, connection management
+server/           Relay and mailbox (later phases; empty for now)
+docs/             Design and protocol documents
+```
+
+## Building
+
+**Rust core** (needs Rust 1.88+):
+
+```sh
+cd core
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo deny check          # needs `cargo install cargo-deny`
+```
+
+**Android app** (needs Android SDK + NDK, `cargo install cargo-ndk`, and the
+Android Rust targets):
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cd android
+./gradlew assemblePlayDebug assembleFossDebug
+```
+
+The `core-bindings` module builds the Rust core for each ABI with `cargo-ndk`
+and generates the Kotlin bindings with UniFFI as part of the Gradle build.
+
+## Documents
+
+- [Design overview](docs/design.md)
+- [Protocol specification](docs/protocol.md)
+
+## Licence
+
+[MPL-2.0](LICENSE). Contributions are accepted under the same licence with a
+[DCO sign-off](CONTRIBUTING.md). To report a security problem, see
+[SECURITY.md](SECURITY.md).

@@ -1,0 +1,109 @@
+# Pairline protocol, version 1
+
+This is the wire protocol as implemented in `core/crates/p2p-core`. Any
+change to bytes on the wire must update this file in the same pull request.
+
+All handshakes use the Noise suite `25519_ChaChaPoly_BLAKE2s`.
+
+## Identities
+
+- Each install generates one long-term X25519 key pair (the Noise static key
+  `s`) on first launch.
+- **Device ID** = first 16 bytes of `BLAKE2s-256(static public key)`.
+- `derive(key, label)` = keyed `BLAKE2s-256` (MAC mode) with `key` as the key
+  and `label` as the message.
+
+## Framing
+
+A TCP stream carries frames: `u16 length (big-endian) || payload`. A payload
+is exactly one Noise message, at most 65,535 bytes.
+
+## Pairing (QR path)
+
+The **host** shows a QR code; the **joiner** scans it.
+
+### Invite (QR payload)
+
+```
+pairline://pair?v=1&a=<addrs>&p=<port>&s=<host static>&k=<secret>&n=<name>
+```
+
+| Field | Meaning |
+| --- | --- |
+| `v` | Invite version, `1` |
+| `a` | Comma-separated IPv4/IPv6 literals of the host |
+| `p` | Host TCP port |
+| `s` | Host static public key, base64url (no padding) |
+| `k` | One-time 32-byte secret, base64url (no padding) |
+| `n` | Host display name, UTF-8 then base64url (no padding) |
+
+Unknown fields are ignored. The secret is valid for 120 seconds and for one
+handshake attempt; any failure burns it.
+
+### Handshake
+
+`Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-pair-v1`, PSK =
+`k`. The joiner is the initiator and uses the host static key from the invite.
+
+```
+joiner -> host : e, es              payload: empty
+host -> joiner : e, ee              payload: host Hello
+joiner -> host : s, se, psk         payload: joiner Hello
+```
+
+After the handshake, with `h` the final handshake hash:
+
+- `pair_secret = derive(h, "pair-secret")`
+- `check_code` = first 4 bytes of `derive(h, "check-code")` as a big-endian
+  `u32`, modulo 1,000,000, shown as 6 digits.
+
+Both screens show the peer's name and the check code.
+
+### Decision
+
+Both sides switch to Noise transport mode. When the host's user taps Accept
+or Decline, the host sends one transport message containing
+`Envelope { pair_decision: { accepted } }`, then closes. The joiner stores the
+peer only on `accepted = true`. (A wrong secret fails only at the host, so the
+joiner cannot otherwise tell.)
+
+Each side stores: peer static key, `pair_secret`, peer display name.
+
+### Code path (fallback, not yet implemented)
+
+A 6-digit code typed by the joiner drives SPAKE2 (Ed25519 group, device IDs
+as identities); its output becomes the PSK for
+`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`. Specified in the design document;
+to be added here when implemented.
+
+## Sessions (paired peers)
+
+`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-session-v1`, PSK =
+`pair_secret`.
+
+```
+initiator -> responder : e, es, s, ss       payload: initiator Hello
+responder -> initiator : e, ee, se, psk     payload: responder Hello
+```
+
+The responder reads message 1, looks up the initiator's static key in its
+paired-peer table, and only then sets the PSK. Unknown keys get no reply.
+
+Discovery (DNS-SD service `_pairline._tcp`, rotating TXT tags) is specified
+in the design document and not yet implemented here.
+
+## Transport
+
+Each transport message decrypts to exactly one protobuf `Envelope`
+(`proto/envelope.proto`), at most 65,519 bytes encoded.
+
+**Rekeying:** after 2^20 messages or 2^30 plaintext bytes in one direction,
+the sender sends `Envelope { rekey: {} }` and then rotates its outgoing key
+(Noise `Rekey()`); the receiver rotates its incoming key right after reading
+that envelope.
+
+## Versioning
+
+`Hello.protocol_version` is `1`. New protobuf fields must be optional. A
+breaking change bumps the prologue strings (`-v2`), so mismatched builds fail
+cleanly at the handshake.

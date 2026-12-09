@@ -1,0 +1,38 @@
+# Fuzz targets (cargo-fuzz, needs nightly): cargo +nightly fuzz run frame_decoder
+[package]
+name = "p2p-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MPL-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+p2p-core = { path = "../crates/p2p-core" }
+
+[[bin]]
+name = "frame_decoder"
+path = "fuzz_targets/frame_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "invite_uri"
+path = "fuzz_targets/invite_uri.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pairing_host"
+path = "fuzz_targets/pairing_host.rs"
+test = false
+doc = false
+bench = false
+
+# Keep this crate out of the main workspace.
+[workspace]

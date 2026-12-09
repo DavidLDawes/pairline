@@ -1,0 +1,3 @@
+[bindings.kotlin]
+package_name = "io.github.davidldawes.pairline.core"
+cdylib_name = "pairline_core"

@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Pairline wire messages. Every plaintext inside a Noise transport message is
+// exactly one Envelope. New fields must be optional (proto3 default); a
+// breaking change bumps the Noise prologue string instead.
+
+syntax = "proto3";
+
+package pairline.v1;
+
+message Envelope {
+  oneof body {
+    Hello hello = 1;
+    Text text = 2;
+    Ack ack = 3;
+    FileOffer file_offer = 4;
+    FileAccept file_accept = 5;
+    FileReject file_reject = 6;
+    FileChunk file_chunk = 7;
+    FileDone file_done = 8;
+    Ping ping = 9;
+    Pong pong = 10;
+    Rekey rekey = 11;
+    Unpair unpair = 12;
+    Close close = 13;
+    PairDecision pair_decision = 14;
+  }
+}
+
+// First message in each direction of every handshake (carried as the
+// handshake payload, not as a transport message).
+message Hello {
+  uint32 protocol_version = 1;
+  string display_name = 2;
+  string device_model = 3;
+  repeated string capabilities = 4;
+}
+
+message Text {
+  bytes message_id = 1;   // UUIDv7, 16 bytes
+  string body = 2;
+  int64 sent_at_ms = 3;   // sender's clock, Unix milliseconds
+}
+
+message Ack {
+  repeated bytes message_ids = 1;
+}
+
+message FileOffer {
+  bytes offer_id = 1;
+  string name = 2;
+  uint64 size = 3;
+  string mime_type = 4;
+  bytes blake3_hash = 5;
+}
+
+message FileAccept {
+  bytes offer_id = 1;
+  uint64 resume_offset = 2;
+}
+
+message FileReject {
+  bytes offer_id = 1;
+  string reason = 2;
+}
+
+message FileChunk {
+  bytes offer_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;         // at most 60 KiB
+}
+
+message FileDone {
+  bytes offer_id = 1;
+}
+
+message Ping {
+  uint64 nonce = 1;
+}
+
+message Pong {
+  uint64 nonce = 1;
+}
+
+// Both sides call rekey() on their transport after exchanging this.
+message Rekey {}
+
+message Unpair {}
+
+message Close {
+  string reason = 1;
+}
+
+// Sent once by the pairing host, as the first transport message after the
+// pairing handshake, when its user taps Accept or Decline. The joiner stores
+// the new peer only after receiving accepted = true.
+message PairDecision {
+  bool accepted = 1;
+}

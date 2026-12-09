@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+//! Kotlin (and later Swift) bindings for the protocol core, via UniFFI.
+//!
+//! Everything crossing the boundary is plain bytes, strings and small
+//! records. Kotlin owns sockets and storage; it passes received frame
+//! payloads in and writes returned bytes out (framed with [`encode_frame`]).
+
+use std::sync::{Arc, Mutex};
+
+use p2p_core::framing;
+use p2p_core::keys::{self, StaticKeypair};
+use p2p_core::pairing::{self, PairingInvite};
+use p2p_core::proto::{self, Envelope, envelope::Body};
+use p2p_core::session::{self, Session};
+use zeroize::Zeroizing;
+
+uniffi::setup_scaffolding!();
+
+/// Errors surfaced to Kotlin.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum CoreError {
+    #[error("handshake or decryption failed: {detail}")]
+    Crypto { detail: String },
+    #[error("invalid input: {detail}")]
+    Invalid { detail: String },
+    #[error("unknown peer")]
+    UnknownPeer,
+    #[error("pairing invite expired")]
+    InviteExpired,
+    #[error("called in the wrong state: {detail}")]
+    State { detail: String },
+}
+
+impl From<p2p_core::Error> for CoreError {
+    fn from(e: p2p_core::Error) -> Self {
+        use p2p_core::Error as E;
+        match e {
+            E::Noise(_) => Self::Crypto { detail: e.to_string() },
+            E::UnknownPeer => Self::UnknownPeer,
+            E::InviteExpired => Self::InviteExpired,
+            E::State(s) => Self::State { detail: s.into() },
+            other => Self::Invalid {
+                detail: other.to_string(),
+            },
+        }
+    }
+}
+
+type R<T> = Result<T, CoreError>;
+
+fn state(detail: &str) -> CoreError {
+    CoreError::State { detail: detail.into() }
+}
+
+fn key32(bytes: &[u8], what: &str) -> R<[u8; 32]> {
+    bytes.try_into().map_err(|_| CoreError::Invalid {
+        detail: format!("{what} must be 32 bytes"),
+    })
+}
+
+// ---------- identity ----------
+
+/// A device's static key pair. Kotlin wraps `private_key` with an Android
+/// Keystore key before storing it, and clears the array after use.
+#[derive(uniffi::Record)]
+pub struct Identity {
+    pub public_key: Vec<u8>,
+    pub private_key: Vec<u8>,
+}
+
+impl Identity {
+    fn keypair(&self) -> R<StaticKeypair> {
+        Ok(StaticKeypair::from_parts(&self.private_key, &self.public_key)?)
+    }
+}
+
+/// Generate this install's long-term identity.
+#[uniffi::export]
+pub fn generate_identity() -> R<Identity> {
+    let kp = StaticKeypair::generate()?;
+    Ok(Identity {
+        public_key: kp.public.to_vec(),
+        private_key: kp.private_bytes().to_vec(),
+    })
+}
+
+/// 16-byte device ID for a static public key.
+#[uniffi::export]
+pub fn device_id(public_key: Vec<u8>) -> R<Vec<u8>> {
+    Ok(keys::device_id(&key32(&public_key, "public key")?).to_vec())
+}
+
+// ---------- framing ----------
+
+/// Prefix a payload with its `u16` length for writing to a socket.
+#[uniffi::export]
+pub fn encode_frame(payload: Vec<u8>) -> R<Vec<u8>> {
+    Ok(framing::encode_frame(&payload)?)
+}
+
+/// Reassembles frames from socket reads.
+#[derive(uniffi::Object, Default)]
+pub struct FrameDecoder {
+    inner: Mutex<framing::FrameDecoder>,
+}
+
+#[uniffi::export]
+impl FrameDecoder {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn push(&self, bytes: Vec<u8>) {
+        self.inner.lock().expect("poisoned").push(&bytes);
+    }
+
+    pub fn next_frame(&self) -> Option<Vec<u8>> {
+        self.inner.lock().expect("poisoned").next_frame()
+    }
+}
+
+// ---------- hello / peers ----------
+
+/// The `Hello` each side sends during a handshake.
+#[derive(uniffi::Record, Clone)]
+pub struct PeerHello {
+    pub display_name: String,
+    pub device_model: String,
+    pub protocol_version: u32,
+}
+
+impl From<&PeerHello> for proto::Hello {
+    fn from(h: &PeerHello) -> Self {
+        proto::Hello {
+            protocol_version: p2p_core::PROTOCOL_VERSION,
+            display_name: h.display_name.clone(),
+            device_model: h.device_model.clone(),
+            capabilities: vec![],
+        }
+    }
+}
+
+impl From<proto::Hello> for PeerHello {
+    fn from(h: proto::Hello) -> Self {
+        Self {
+            display_name: h.display_name,
+            device_model: h.device_model,
+            protocol_version: h.protocol_version,
+        }
+    }
+}
+
+/// What to store for a newly paired peer (once accepted).
+#[derive(uniffi::Record)]
+pub struct PairedPeer {
+    pub peer_static: Vec<u8>,
+    pub pair_secret: Vec<u8>,
+    pub check_code: String,
+    pub hello: PeerHello,
+}
+
+impl From<pairing::PairingResult> for PairedPeer {
+    fn from(r: pairing::PairingResult) -> Self {
+        Self {
+            peer_static: r.peer_static.to_vec(),
+            pair_secret: r.pair_secret.to_vec(),
+            check_code: r.check_code,
+            hello: r.peer_hello.into(),
+        }
+    }
+}
+
+// ---------- pairing ----------
+
+/// Fields of a scanned invite worth showing before connecting.
+#[derive(uniffi::Record)]
+pub struct InviteInfo {
+    pub host_name: String,
+    pub addrs: Vec<String>,
+    pub port: u16,
+}
+
+/// Parse a scanned QR payload without starting a handshake.
+#[uniffi::export]
+pub fn parse_invite(uri: String) -> R<InviteInfo> {
+    let inv = PairingInvite::from_uri(&uri)?;
+    Ok(InviteInfo {
+        host_name: inv.name.clone(),
+        addrs: inv.addrs.clone(),
+        port: inv.port,
+    })
+}
+
+/// The phone showing the QR code.
+#[derive(uniffi::Object)]
+pub struct PairingHost {
+    host: Mutex<Option<pairing::PairingHost>>,
+    session: Mutex<Option<Session>>,
+    invite_uri: String,
+}
+
+#[uniffi::export]
+impl PairingHost {
+    /// Start hosting on `addrs`:`port` (the listener Kotlin already opened).
+    #[uniffi::constructor]
+    pub fn new(identity: Identity, addrs: Vec<String>, port: u16, hello: PeerHello) -> R<Arc<Self>> {
+        let (host, invite) = pairing::PairingHost::new(&identity.keypair()?, addrs, port, &(&hello).into())?;
+        Ok(Arc::new(Self {
+            host: Mutex::new(Some(host)),
+            session: Mutex::new(None),
+            invite_uri: invite.to_uri(),
+        }))
+    }
+
+    /// The string to render as a QR code.
+    pub fn invite_uri(&self) -> String {
+        self.invite_uri.clone()
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.host
+            .lock()
+            .expect("poisoned")
+            .as_ref()
+            .is_none_or(|h| h.is_expired())
+    }
+
+    /// Handle message 1; returns message 2.
+    pub fn read_first(&self, message: Vec<u8>) -> R<Vec<u8>> {
+        let mut guard = self.host.lock().expect("poisoned");
+        let host = guard.as_mut().ok_or_else(|| state("host finished"))?;
+        Ok(host.read_first(&message)?)
+    }
+
+    /// Handle message 3; show the result's name and check code, then call
+    /// [`Self::decide`].
+    pub fn read_final(&self, message: Vec<u8>) -> R<PairedPeer> {
+        let host = self
+            .host
+            .lock()
+            .expect("poisoned")
+            .take()
+            .ok_or_else(|| state("host finished"))?;
+        let (result, session) = host.read_final(&message)?;
+        *self.session.lock().expect("poisoned") = Some(session);
+        Ok(result.into())
+    }
+
+    /// Encrypt the user's Accept/Decline decision; send it framed, then close.
+    pub fn decide(&self, accepted: bool) -> R<Vec<u8>> {
+        let mut session = self
+            .session
+            .lock()
+            .expect("poisoned")
+            .take()
+            .ok_or_else(|| state("no session"))?;
+        Ok(session.seal(&pairing::decision(accepted))?)
+    }
+}
+
+/// The phone that scanned the QR code.
+#[derive(uniffi::Object)]
+pub struct PairingJoiner {
+    joiner: Mutex<Option<pairing::PairingJoiner>>,
+    session: Mutex<Option<Session>>,
+    first_message: Vec<u8>,
+}
+
+/// Joiner's reply to the host: message 3 plus the tentative peer.
+#[derive(uniffi::Record)]
+pub struct JoinReply {
+    pub message: Vec<u8>,
+    pub peer: PairedPeer,
+}
+
+#[uniffi::export]
+impl PairingJoiner {
+    #[uniffi::constructor]
+    pub fn new(identity: Identity, invite_uri: String, hello: PeerHello) -> R<Arc<Self>> {
+        let invite = PairingInvite::from_uri(&invite_uri)?;
+        let (joiner, m1) = pairing::PairingJoiner::start(&identity.keypair()?, &invite, &(&hello).into())?;
+        Ok(Arc::new(Self {
+            joiner: Mutex::new(Some(joiner)),
+            session: Mutex::new(None),
+            first_message: m1,
+        }))
+    }
+
+    /// Message 1, to send right after connecting.
+    pub fn first_message(&self) -> Vec<u8> {
+        self.first_message.clone()
+    }
+
+    /// Handle message 2. Show the check code, but do not store the peer yet.
+    pub fn read_reply(&self, message: Vec<u8>) -> R<JoinReply> {
+        let joiner = self
+            .joiner
+            .lock()
+            .expect("poisoned")
+            .take()
+            .ok_or_else(|| state("joiner finished"))?;
+        let (m3, result, session) = joiner.read_reply(&message)?;
+        *self.session.lock().expect("poisoned") = Some(session);
+        Ok(JoinReply {
+            message: m3,
+            peer: result.into(),
+        })
+    }
+
+    /// Handle the host's decision; store the peer only if this returns true.
+    pub fn read_decision(&self, ciphertext: Vec<u8>) -> R<bool> {
+        let mut session = self
+            .session
+            .lock()
+            .expect("poisoned")
+            .take()
+            .ok_or_else(|| state("no session"))?;
+        Ok(pairing::is_accepted(&session.open(&ciphertext)?))
+    }
+}
+
+// ---------- sessions ----------
+
+/// Kotlin's paired-peer table, queried when a peer connects.
+#[uniffi::export(with_foreign)]
+pub trait PeerStore: Send + Sync {
+    /// The stored pair secret for `peer_static`, or null if not paired.
+    fn pair_secret(&self, peer_static: Vec<u8>) -> Option<Vec<u8>>;
+}
+
+/// An incoming message, decoded.
+#[derive(uniffi::Enum)]
+pub enum Incoming {
+    Text {
+        message_id: Vec<u8>,
+        body: String,
+        sent_at_ms: i64,
+    },
+    Ack {
+        message_ids: Vec<Vec<u8>>,
+    },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
+    Rekey,
+    Close {
+        reason: String,
+    },
+    /// Messages not yet handled by these bindings (files, unpair, ...).
+    Other,
+}
+
+impl From<Envelope> for Incoming {
+    fn from(e: Envelope) -> Self {
+        match e.body {
+            Some(Body::Text(t)) => Self::Text {
+                message_id: t.message_id,
+                body: t.body,
+                sent_at_ms: t.sent_at_ms,
+            },
+            Some(Body::Ack(a)) => Self::Ack {
+                message_ids: a.message_ids,
+            },
+            Some(Body::Ping(p)) => Self::Ping { nonce: p.nonce },
+            Some(Body::Pong(p)) => Self::Pong { nonce: p.nonce },
+            Some(Body::Rekey(_)) => Self::Rekey,
+            Some(Body::Close(c)) => Self::Close { reason: c.reason },
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Connecting side of a session handshake.
+#[derive(uniffi::Object)]
+pub struct SessionInitiator {
+    inner: Mutex<Option<session::SessionInitiator>>,
+    first_message: Vec<u8>,
+}
+
+#[uniffi::export]
+impl SessionInitiator {
+    #[uniffi::constructor]
+    pub fn new(identity: Identity, peer_static: Vec<u8>, pair_secret: Vec<u8>, hello: PeerHello) -> R<Arc<Self>> {
+        let secret = Zeroizing::new(key32(&pair_secret, "pair secret")?);
+        let (init, m1) = session::SessionInitiator::start(
+            &identity.keypair()?,
+            &key32(&peer_static, "peer key")?,
+            &secret,
+            &(&hello).into(),
+        )?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(Some(init)),
+            first_message: m1,
+        }))
+    }
+
+    pub fn first_message(&self) -> Vec<u8> {
+        self.first_message.clone()
+    }
+
+    pub fn read_reply(&self, message: Vec<u8>) -> R<Arc<SecureSession>> {
+        let init = self
+            .inner
+            .lock()
+            .expect("poisoned")
+            .take()
+            .ok_or_else(|| state("initiator finished"))?;
+        let (session, hello) = init.read_reply(&message)?;
+        Ok(Arc::new(SecureSession::new(session, hello.into())))
+    }
+}
+
+/// Result of accepting an incoming connection.
+#[derive(uniffi::Record)]
+pub struct AcceptedSession {
+    /// Message 2, to send back framed.
+    pub reply: Vec<u8>,
+    pub session: Arc<SecureSession>,
+}
+
+/// Accept an incoming session's first message.
+#[uniffi::export]
+pub fn accept_session(
+    identity: Identity,
+    message: Vec<u8>,
+    hello: PeerHello,
+    peers: Arc<dyn PeerStore>,
+) -> R<AcceptedSession> {
+    let accepted = session::respond(&identity.keypair()?, &message, &(&hello).into(), |pk| {
+        peers
+            .pair_secret(pk.to_vec())
+            .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
+            .map(Zeroizing::new)
+    })?;
+    Ok(AcceptedSession {
+        reply: accepted.reply,
+        session: Arc::new(SecureSession::new(accepted.session, accepted.peer_hello.into())),
+    })
+}
+
+/// An established session.
+#[derive(uniffi::Object)]
+pub struct SecureSession {
+    inner: Mutex<Session>,
+    peer_hello: PeerHello,
+}
+
+impl SecureSession {
+    fn new(session: Session, peer_hello: PeerHello) -> Self {
+        Self {
+            inner: Mutex::new(session),
+            peer_hello,
+        }
+    }
+
+    fn seal(&self, body: Body) -> R<Vec<u8>> {
+        Ok(self
+            .inner
+            .lock()
+            .expect("poisoned")
+            .seal(&Envelope { body: Some(body) })?)
+    }
+}
+
+#[uniffi::export]
+impl SecureSession {
+    pub fn peer_static(&self) -> Vec<u8> {
+        self.inner.lock().expect("poisoned").peer_static().to_vec()
+    }
+
+    pub fn peer_hello(&self) -> PeerHello {
+        self.peer_hello.clone()
+    }
+
+    pub fn seal_text(&self, message_id: Vec<u8>, body: String, sent_at_ms: i64) -> R<Vec<u8>> {
+        self.seal(Body::Text(proto::Text {
+            message_id,
+            body,
+            sent_at_ms,
+        }))
+    }
+
+    pub fn seal_ack(&self, message_ids: Vec<Vec<u8>>) -> R<Vec<u8>> {
+        self.seal(Body::Ack(proto::Ack { message_ids }))
+    }
+
+    pub fn seal_ping(&self, nonce: u64) -> R<Vec<u8>> {
+        self.seal(Body::Ping(proto::Ping { nonce }))
+    }
+
+    pub fn seal_pong(&self, nonce: u64) -> R<Vec<u8>> {
+        self.seal(Body::Pong(proto::Pong { nonce }))
+    }
+
+    /// Rotates the outgoing key after sealing; send it before anything else.
+    pub fn seal_rekey(&self) -> R<Vec<u8>> {
+        self.seal(Body::Rekey(proto::Rekey {}))
+    }
+
+    pub fn should_rekey(&self) -> bool {
+        self.inner.lock().expect("poisoned").should_rekey()
+    }
+
+    /// Decrypt one received frame payload.
+    pub fn open(&self, ciphertext: Vec<u8>) -> R<Incoming> {
+        Ok(self.inner.lock().expect("poisoned").open(&ciphertext)?.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OnePeer(Vec<u8>, Vec<u8>);
+    impl PeerStore for OnePeer {
+        fn pair_secret(&self, peer_static: Vec<u8>) -> Option<Vec<u8>> {
+            (peer_static == self.0).then(|| self.1.clone())
+        }
+    }
+
+    fn hello(name: &str) -> PeerHello {
+        PeerHello {
+            display_name: name.into(),
+            device_model: "test".into(),
+            protocol_version: 1,
+        }
+    }
+
+    #[test]
+    fn ffi_pair_then_chat() {
+        let ann = generate_identity().unwrap();
+        let bob = generate_identity().unwrap();
+        let ann_pub = ann.public_key.clone();
+        let bob_pub = bob.public_key.clone();
+        let bob_again = Identity {
+            public_key: bob.public_key.clone(),
+            private_key: bob.private_key.clone(),
+        };
+        let ann_again = Identity {
+            public_key: ann.public_key.clone(),
+            private_key: ann.private_key.clone(),
+        };
+
+        let host = PairingHost::new(ann, vec!["10.0.0.2".into()], 4000, hello("Ann")).unwrap();
+        assert_eq!(parse_invite(host.invite_uri()).unwrap().host_name, "Ann");
+        let joiner = PairingJoiner::new(bob, host.invite_uri(), hello("Bob")).unwrap();
+        let m2 = host.read_first(joiner.first_message()).unwrap();
+        let reply = joiner.read_reply(m2).unwrap();
+        let host_view = host.read_final(reply.message).unwrap();
+        assert_eq!(host_view.check_code, reply.peer.check_code);
+        assert!(joiner.read_decision(host.decide(true).unwrap()).unwrap());
+
+        let init = SessionInitiator::new(bob_again, ann_pub, reply.peer.pair_secret.clone(), hello("Bob")).unwrap();
+        let store = Arc::new(OnePeer(bob_pub, host_view.pair_secret.clone()));
+        let acc = accept_session(ann_again, init.first_message(), hello("Ann"), store).unwrap();
+        let bob_session = init.read_reply(acc.reply).unwrap();
+        assert_eq!(bob_session.peer_hello().display_name, "Ann");
+
+        let c = bob_session.seal_text(vec![1; 16], "hi Ann".into(), 5).unwrap();
+        match acc.session.open(c).unwrap() {
+            Incoming::Text { body, .. } => assert_eq!(body, "hi Ann"),
+            _ => panic!("expected text"),
+        }
+    }
+}

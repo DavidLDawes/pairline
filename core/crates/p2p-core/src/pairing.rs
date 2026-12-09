@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+//! First-time pairing from a QR invite.
+//!
+//! The host shows a QR code ([`PairingInvite`]) with its address, its static
+//! public key and a one-time 32-byte secret. The joiner scans it and runs
+//! `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s` as initiator:
+//!
+//! ```text
+//!   joiner -> host : e, es                (msg 1, empty payload)
+//!   host -> joiner : e, ee                (msg 2, host Hello)
+//!   joiner -> host : s, se, psk           (msg 3, joiner Hello)
+//! ```
+//!
+//! `XK` proves the host holds the key in the QR. The PSK proves the joiner saw
+//! the QR. Both sides end with the peer's static key, a shared `pair_secret`
+//! and a 6-digit check code to show on both screens.
+//!
+//! The joiner cannot tell from the handshake alone whether the host accepted
+//! it (a wrong secret only fails at the host). So both sides switch to a
+//! transport [`Session`], and the host sends one `PairDecision` envelope once
+//! its user taps Accept or Decline. The joiner stores the peer only after
+//! `accepted = true` arrives.
+
+use std::time::{Duration, Instant};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use prost::Message;
+use zeroize::Zeroizing;
+
+use crate::keys::{self, KEY_LEN, StaticKeypair};
+use crate::proto::{Envelope, Hello, PairDecision, envelope::Body};
+use crate::session::Session;
+use crate::{Error, Result, SUITE};
+
+/// Noise prologue for pairing; bump on breaking changes.
+pub const PAIR_PROLOGUE: &[u8] = b"pairline-pair-v1";
+
+/// How long an invite stays valid.
+pub const INVITE_TTL: Duration = Duration::from_secs(120);
+
+/// URI scheme of the QR payload.
+pub const INVITE_SCHEME: &str = "pairline://pair?";
+
+const MAX_NOISE_MSG: usize = 65_535;
+
+fn pattern() -> Result<snow::params::NoiseParams> {
+    format!("Noise_XKpsk3_{SUITE}").parse().map_err(Error::Noise)
+}
+
+/// What the host's QR code carries.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairingInvite {
+    /// Invite format version.
+    pub version: u8,
+    /// Host addresses (IPv4 and/or IPv6 literals) to try.
+    pub addrs: Vec<String>,
+    /// TCP port the host is listening on.
+    pub port: u16,
+    /// Host static public key.
+    pub host_static: [u8; KEY_LEN],
+    /// One-time pairing secret, used as the Noise PSK.
+    pub secret: Zeroizing<[u8; 32]>,
+    /// Host display name, shown to the joiner before connecting.
+    pub name: String,
+}
+
+impl std::fmt::Debug for PairingInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingInvite")
+            .field("addrs", &self.addrs)
+            .field("port", &self.port)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PairingInvite {
+    /// Encode as the QR payload: `pairline://pair?v=1&a=..&p=..&s=..&k=..&n=..`.
+    pub fn to_uri(&self) -> String {
+        format!(
+            "{INVITE_SCHEME}v={}&a={}&p={}&s={}&k={}&n={}",
+            self.version,
+            self.addrs.join(","),
+            self.port,
+            B64.encode(self.host_static),
+            B64.encode(self.secret.as_ref()),
+            B64.encode(self.name.as_bytes()),
+        )
+    }
+
+    /// Parse a scanned QR payload.
+    pub fn from_uri(uri: &str) -> Result<Self> {
+        let query = uri.strip_prefix(INVITE_SCHEME).ok_or(Error::InvalidInvite("scheme"))?;
+        let (mut v, mut a, mut p, mut s, mut k, mut n) = (None, None, None, None, None, None);
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').ok_or(Error::InvalidInvite("field"))?;
+            match key {
+                "v" => v = Some(value),
+                "a" => a = Some(value),
+                "p" => p = Some(value),
+                "s" => s = Some(value),
+                "k" => k = Some(value),
+                "n" => n = Some(value),
+                _ => {} // ignore unknown fields from newer versions
+            }
+        }
+
+        let version: u8 = v
+            .ok_or(Error::InvalidInvite("v"))?
+            .parse()
+            .map_err(|_| Error::InvalidInvite("v"))?;
+        if version != 1 {
+            return Err(Error::InvalidInvite("unsupported version"));
+        }
+        let addrs: Vec<String> = a
+            .ok_or(Error::InvalidInvite("a"))?
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if addrs.is_empty()
+            || addrs
+                .iter()
+                .any(|a| !a.chars().all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':'))
+        {
+            return Err(Error::InvalidInvite("a"));
+        }
+        let port: u16 = p
+            .ok_or(Error::InvalidInvite("p"))?
+            .parse()
+            .map_err(|_| Error::InvalidInvite("p"))?;
+        let host_static: [u8; KEY_LEN] = B64
+            .decode(s.ok_or(Error::InvalidInvite("s"))?)
+            .map_err(|_| Error::InvalidInvite("s"))?
+            .try_into()
+            .map_err(|_| Error::InvalidInvite("s"))?;
+        let secret_vec = Zeroizing::new(
+            B64.decode(k.ok_or(Error::InvalidInvite("k"))?)
+                .map_err(|_| Error::InvalidInvite("k"))?,
+        );
+        let secret: [u8; 32] = secret_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidInvite("k"))?;
+        let name = String::from_utf8(
+            B64.decode(n.unwrap_or_default())
+                .map_err(|_| Error::InvalidInvite("n"))?,
+        )
+        .map_err(|_| Error::InvalidInvite("n"))?;
+
+        Ok(Self {
+            version,
+            addrs,
+            port,
+            host_static,
+            secret: Zeroizing::new(secret),
+            name,
+        })
+    }
+}
+
+/// What both sides know after a successful pairing.
+pub struct PairingResult {
+    /// The peer's static public key; pin it.
+    pub peer_static: [u8; KEY_LEN],
+    /// The peer's `Hello` (name, model, versions).
+    pub peer_hello: Hello,
+    /// Shared secret used as the PSK for every later session.
+    pub pair_secret: Zeroizing<[u8; 32]>,
+    /// 6-digit code both screens show; users confirm they match.
+    pub check_code: String,
+}
+
+impl std::fmt::Debug for PairingResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingResult")
+            .field("peer", &keys::hex(&keys::device_id(&self.peer_static)))
+            .field("check_code", &self.check_code)
+            .finish_non_exhaustive()
+    }
+}
+
+fn finish(hs: &snow::HandshakeState, peer_hello: Hello) -> Result<PairingResult> {
+    let peer_static: [u8; KEY_LEN] = hs
+        .get_remote_static()
+        .ok_or(Error::State("no remote static"))?
+        .try_into()
+        .map_err(|_| Error::State("remote static length"))?;
+    let hh = hs.get_handshake_hash();
+    let pair_secret = keys::derive(hh, b"pair-secret");
+    let code_key = keys::derive(hh, b"check-code");
+    let n = u32::from_be_bytes([code_key[0], code_key[1], code_key[2], code_key[3]]) % 1_000_000;
+    Ok(PairingResult {
+        peer_static,
+        peer_hello,
+        pair_secret,
+        check_code: format!("{n:06}"),
+    })
+}
+
+/// The phone showing the QR code (Noise responder).
+pub struct PairingHost {
+    hs: Option<snow::HandshakeState>,
+    hello: Vec<u8>,
+    created: Instant,
+    got_first: bool,
+}
+
+impl PairingHost {
+    /// Start hosting: returns the host state and the invite to show as a QR.
+    pub fn new(
+        identity: &StaticKeypair,
+        addrs: Vec<String>,
+        port: u16,
+        hello: &Hello,
+    ) -> Result<(Self, PairingInvite)> {
+        let secret = keys::random_bytes::<32>()?;
+        let hs = snow::Builder::new(pattern()?)
+            .local_private_key(identity.private_bytes())?
+            .psk(3, &secret)?
+            .prologue(PAIR_PROLOGUE)?
+            .build_responder()?;
+        let invite = PairingInvite {
+            version: 1,
+            addrs,
+            port,
+            host_static: identity.public,
+            secret,
+            name: hello.display_name.clone(),
+        };
+        let host = Self {
+            hs: Some(hs),
+            hello: hello.encode_to_vec(),
+            created: Instant::now(),
+            got_first: false,
+        };
+        Ok((host, invite))
+    }
+
+    /// True once [`INVITE_TTL`] has passed; the caller should close the
+    /// listener and drop this host.
+    pub fn is_expired(&self) -> bool {
+        self.created.elapsed() > INVITE_TTL
+    }
+
+    /// Handle the joiner's first message; returns message 2 to send.
+    pub fn read_first(&mut self, msg1: &[u8]) -> Result<Vec<u8>> {
+        if self.is_expired() {
+            self.hs = None;
+            return Err(Error::InviteExpired);
+        }
+        if self.got_first {
+            return Err(Error::State("read_first called twice"));
+        }
+        let hs = self.hs.as_mut().ok_or(Error::State("pairing host already used"))?;
+        let mut buf = vec![0u8; MAX_NOISE_MSG];
+        let res = hs.read_message(msg1, &mut buf).and_then(|_| {
+            let mut out = vec![0u8; MAX_NOISE_MSG];
+            let n = hs.write_message(&self.hello, &mut out)?;
+            out.truncate(n);
+            Ok(out)
+        });
+        match res {
+            Ok(out) => {
+                self.got_first = true;
+                Ok(out)
+            }
+            Err(e) => {
+                self.hs = None; // single use: any failure burns the invite
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Handle message 3. On success the caller shows the joiner's name and
+    /// the check code, asks the user to accept, and sends
+    /// [`decision`]`(accepted)` over the returned session.
+    pub fn read_final(mut self, msg3: &[u8]) -> Result<(PairingResult, Session)> {
+        if !self.got_first {
+            return Err(Error::State("read_final before read_first"));
+        }
+        let mut hs = self.hs.take().ok_or(Error::State("pairing host already used"))?;
+        let mut buf = vec![0u8; MAX_NOISE_MSG];
+        let n = hs.read_message(msg3, &mut buf)?;
+        if !hs.is_handshake_finished() {
+            return Err(Error::State("handshake not finished"));
+        }
+        let peer_hello = Hello::decode(&buf[..n])?;
+        let result = finish(&hs, peer_hello)?;
+        let session = Session::new(hs.into_transport_mode()?, result.peer_static);
+        Ok((result, session))
+    }
+}
+
+/// The envelope the host sends after its user decides.
+pub fn decision(accepted: bool) -> Envelope {
+    Envelope {
+        body: Some(Body::PairDecision(PairDecision { accepted })),
+    }
+}
+
+/// Interpret the joiner's first transport message: `Ok(true)` only for an
+/// explicit acceptance.
+pub fn is_accepted(envelope: &Envelope) -> bool {
+    matches!(envelope.body, Some(Body::PairDecision(PairDecision { accepted: true })))
+}
+
+/// The phone that scanned the QR code (Noise initiator).
+pub struct PairingJoiner {
+    hs: snow::HandshakeState,
+    hello: Vec<u8>,
+}
+
+impl PairingJoiner {
+    /// Start pairing from a scanned invite; returns message 1 to send.
+    pub fn start(identity: &StaticKeypair, invite: &PairingInvite, hello: &Hello) -> Result<(Self, Vec<u8>)> {
+        let mut hs = snow::Builder::new(pattern()?)
+            .local_private_key(identity.private_bytes())?
+            .remote_public_key(&invite.host_static)?
+            .psk(3, &invite.secret)?
+            .prologue(PAIR_PROLOGUE)?
+            .build_initiator()?;
+        let mut out = vec![0u8; MAX_NOISE_MSG];
+        let n = hs.write_message(&[], &mut out)?;
+        out.truncate(n);
+        Ok((
+            Self {
+                hs,
+                hello: hello.encode_to_vec(),
+            },
+            out,
+        ))
+    }
+
+    /// Handle the host's reply; returns message 3 to send, the result, and the
+    /// session on which the host's `PairDecision` will arrive. Do not store
+    /// the peer until [`is_accepted`] is true for that envelope.
+    pub fn read_reply(mut self, msg2: &[u8]) -> Result<(Vec<u8>, PairingResult, Session)> {
+        let mut buf = vec![0u8; MAX_NOISE_MSG];
+        let n = self.hs.read_message(msg2, &mut buf)?;
+        let host_hello = Hello::decode(&buf[..n])?;
+        let mut out = vec![0u8; MAX_NOISE_MSG];
+        let m = self.hs.write_message(&self.hello, &mut out)?;
+        out.truncate(m);
+        if !self.hs.is_handshake_finished() {
+            return Err(Error::State("handshake not finished"));
+        }
+        let result = finish(&self.hs, host_hello)?;
+        let session = Session::new(self.hs.into_transport_mode()?, result.peer_static);
+        Ok((out, result, session))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(name: &str) -> Hello {
+        Hello {
+            protocol_version: crate::PROTOCOL_VERSION,
+            display_name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn invite() -> PairingInvite {
+        PairingInvite {
+            version: 1,
+            addrs: vec!["192.168.1.20".into(), "fd00::1".into()],
+            port: 40123,
+            host_static: [3u8; 32],
+            secret: Zeroizing::new([5u8; 32]),
+            name: "Ann's Pixel".into(),
+        }
+    }
+
+    #[test]
+    fn invite_uri_round_trip() {
+        let inv = invite();
+        let parsed = PairingInvite::from_uri(&inv.to_uri()).unwrap();
+        assert_eq!(parsed, inv);
+    }
+
+    #[test]
+    fn invite_rejects_garbage() {
+        for bad in [
+            "https://example.com",
+            "pairline://pair?v=2&a=1.2.3.4&p=1&s=AA&k=AA&n=",
+            "pairline://pair?v=1&a=evil.example&p=1&s=AA&k=AA&n=",
+            "pairline://pair?v=1&a=1.2.3.4&p=99999&s=AA&k=AA&n=",
+        ] {
+            assert!(PairingInvite::from_uri(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn qr_pairing_succeeds_and_both_sides_agree() {
+        let host_id = StaticKeypair::generate().unwrap();
+        let join_id = StaticKeypair::generate().unwrap();
+        let (mut host, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+        let inv = PairingInvite::from_uri(&inv.to_uri()).unwrap();
+
+        let (joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Bob")).unwrap();
+        let m2 = host.read_first(&m1).unwrap();
+        let (m3, j, mut js) = joiner.read_reply(&m2).unwrap();
+        let (h, mut hs) = host.read_final(&m3).unwrap();
+
+        assert_eq!(h.peer_static, join_id.public);
+        assert_eq!(j.peer_static, host_id.public);
+        assert_eq!(h.peer_hello.display_name, "Bob");
+        assert_eq!(j.peer_hello.display_name, "Ann");
+        assert_eq!(*h.pair_secret, *j.pair_secret);
+        assert_eq!(h.check_code, j.check_code);
+        assert_eq!(h.check_code.len(), 6);
+
+        let c = hs.seal(&decision(true)).unwrap();
+        assert!(is_accepted(&js.open(&c).unwrap()));
+        let c = hs.seal(&decision(false)).unwrap();
+        assert!(!is_accepted(&js.open(&c).unwrap()));
+    }
+
+    #[test]
+    fn wrong_secret_fails_at_host() {
+        let host_id = StaticKeypair::generate().unwrap();
+        let join_id = StaticKeypair::generate().unwrap();
+        let (mut host, mut inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+        inv.secret = Zeroizing::new([0u8; 32]); // attacker guessed the secret
+
+        let (joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Eve")).unwrap();
+        let m2 = host.read_first(&m1).unwrap();
+        let (m3, _, _) = joiner.read_reply(&m2).unwrap();
+        assert!(host.read_final(&m3).is_err());
+    }
+
+    #[test]
+    fn wrong_host_key_fails() {
+        let host_id = StaticKeypair::generate().unwrap();
+        let impostor = StaticKeypair::generate().unwrap();
+        let join_id = StaticKeypair::generate().unwrap();
+        // The joiner scanned the real host's QR but an impostor answers.
+        let (_real, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+        let (mut fake_host, _) = PairingHost::new(&impostor, vec!["10.0.0.3".into()], 4000, &hello("Mallory")).unwrap();
+
+        let (_joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Bob")).unwrap();
+        assert!(fake_host.read_first(&m1).is_err());
+    }
+
+    #[test]
+    fn host_is_single_use() {
+        let host_id = StaticKeypair::generate().unwrap();
+        let join_id = StaticKeypair::generate().unwrap();
+        let (mut host, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+        assert!(
+            host.read_first(b"garbage that is not a noise message at all......")
+                .is_err()
+        );
+        let (_joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Bob")).unwrap();
+        assert!(host.read_first(&m1).is_err());
+    }
+}

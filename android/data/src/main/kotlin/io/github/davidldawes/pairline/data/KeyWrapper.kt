@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MPL-2.0
+package io.github.davidldawes.pairline.data
+
+import android.content.pm.PackageManager
+import android.content.Context
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Wraps small secrets (the identity private key, the SQLCipher passphrase)
+ * with a non-exportable AES-256-GCM key in the Android Keystore.
+ *
+ * The Keystore key lives in StrongBox when the phone has one, otherwise in
+ * the TEE. Wrapped blobs are `iv (12 bytes) || ciphertext+tag` and are safe to
+ * store in app-private files; they are useless on any other device.
+ */
+class KeyWrapper(
+    private val context: Context,
+    private val alias: String = DEFAULT_ALIAS,
+) {
+    fun wrap(plaintext: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        return cipher.iv + cipher.doFinal(plaintext)
+    }
+
+    fun unwrap(blob: ByteArray): ByteArray {
+        require(blob.size > IV_LEN) { "wrapped blob too short" }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, blob, 0, IV_LEN))
+        return cipher.doFinal(blob, IV_LEN, blob.size - IV_LEN)
+    }
+
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+        (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        return try {
+            generate(strongBox = hasStrongBox())
+        } catch (e: StrongBoxUnavailableException) {
+            generate(strongBox = false)
+        }
+    }
+
+    private fun hasStrongBox(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+
+    private fun generate(strongBox: Boolean): SecretKey {
+        val spec = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .apply { if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) setIsStrongBoxBacked(true) }
+            .build()
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
+            .apply { init(spec) }
+            .generateKey()
+    }
+
+    companion object {
+        const val DEFAULT_ALIAS = "pairline-wrap-v1"
+        private const val KEYSTORE = "AndroidKeyStore"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val IV_LEN = 12
+        private const val TAG_BITS = 128
+    }
+}
