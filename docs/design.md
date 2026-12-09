@@ -1,83 +1,331 @@
-# Pairline design overview
+# P2P Encrypted Android App — Architecture
 
-This is a condensed copy of the design document. The protocol as built is in
-[protocol.md](protocol.md); where they differ, `protocol.md` wins.
+Design document, as of 2026-12-08. Exported from the living design doc; the two
+diagrams are described in text. For wire-level details, [protocol.md](protocol.md)
+is authoritative where the two differ.
 
 ## Summary
 
-A Kotlin + Jetpack Compose Android app around a small Rust protocol core.
-Phones pair in person by scanning a QR code that carries the host's public key
-and a one-time secret. After that they reconnect using the Noise Protocol
-Framework.
+Build a Kotlin + Jetpack Compose app around a small Rust protocol core. Phones on the same Wi-Fi pair by scanning a QR code, which carries the host phone's public key and a one-time secret. After that they reconnect over TCP using the Noise Protocol Framework, with no server anywhere.
 
-- **Pairing:** QR scan → `Noise_XKpsk3`. Fallback: typed 6-digit code →
-  SPAKE2 → `Noise_XXpsk3`.
-- **Reconnecting:** DNS-SD discovery → `Noise_IKpsk2` (one round trip, mutual
-  authentication, forward secrecy).
-- **Core:** Rust (`snow`, `prost`), exposed to Kotlin through UniFFI. The core
-  is sans-IO: Kotlin owns sockets, discovery and storage.
-- **At rest:** Room on SQLCipher; the database key and identity key are
-  wrapped by an Android Keystore AES-256-GCM key (StrongBox when available).
-- **Platform:** minSdk 26 (Android 8), targetSdk 37 (Android 17, which needs
-  the `ACCESS_LOCAL_NETWORK` runtime permission).
+- **Pairing:** QR scan → `Noise_XKpsk3` handshake. If a phone can't scan, type a 6-digit code instead → SPAKE2 → `Noise_XXpsk3`.
+- **Reconnecting:** mDNS/DNS-SD discovery → `Noise_IKpsk2` (one round trip, both sides authenticated, forward secret).
+- **Crypto core:** Rust (`snow`, `spake2`, `prost`), exposed to Kotlin through UniFFI. The core never touches sockets: Kotlin moves bytes and the core turns them into events.
+- **At rest:** Room on SQLCipher. Its key and the identity key are wrapped by an Android Keystore AES key.
+- **Platform:** target API 37 (Android 17), minimum API 26 (Android 8). On Android 17 that means asking for the new `ACCESS_LOCAL_NETWORK` runtime permission.
 
-## Threat model
+**Roadmap:** phase 1 is LAN-only, with no servers. Phase 2 adds internet connections via iroh and a relay. Phase 3 adds audio and video calls, LAN first. Phase 4 adds optional offline delivery through a mailbox. Expected server cost at friends-and-family scale is €0–20 a month.
 
-| Adversary | Defence |
-| --- | --- |
-| Passive LAN observer | Noise transport encryption (ChaCha20-Poly1305) |
-| Active LAN attacker (spoofed mDNS, ARP poisoning) | Static keys pinned at pairing; handshakes fail on mismatch |
-| Bystander photographing the QR | One-time secret, 2-minute TTL, single use, host Accept prompt with check code |
-| Network tracker | Random service names; TXT tags rotate every 10 minutes |
-| Thief with a locked phone | SQLCipher; keys wrapped by hardware-backed Keystore |
-| Recorded traffic, later key theft | Fresh ephemeral keys per session (forward secrecy) |
+**Code:** [DavidLDawes/pairline](https://github.com/DavidLDawes/pairline) holds the Rust core, the Android skeleton and the protocol specification (`docs/protocol.md`). Where wire details differ, the specification in the repo is authoritative.
 
-Out of scope: a compromised or rooted OS, a malicious paired peer, traffic
-analysis of sizes and timing.
+## Goals, assumptions and threat model
+
+The app gives two paired phones an authenticated, end-to-end encrypted channel for messages and files. It needs no accounts, servers or internet.
+
+**Assumptions** (change these and the design changes):
+
+- The payload is chat-style messages plus file transfer. Other payloads can use the same channel.
+- Phase 1: peers talk only while both are on the same LAN with the app open. Later phases add internet connections, calls and optional offline delivery (see Phased roadmap).
+- Pairing happens in person, with both phones in hand.
+- Android only for now. The Rust core keeps an iOS or desktop port open.
+
+**Threat model**
+
+| Adversary | Can | Defence |
+| --- | --- | --- |
+| Passive LAN observer | Sniff all Wi-Fi traffic | Noise transport encryption (ChaCha20-Poly1305) |
+| Active LAN attacker | Spoof mDNS, ARP-poison, intercept TCP | Static keys pinned at pairing; handshake fails on any key mismatch |
+| Bystander during pairing | Photograph the QR code, race to connect | One-time secret, 2-minute TTL, single use, and an Accept prompt on the host that shows the joining device's name |
+| Network tracker | Log mDNS adverts over time | Random service names; peer tag in TXT rotates every 10 minutes |
+| Thief with locked phone | Copy app storage | SQLCipher database; keys wrapped by a hardware-backed Keystore key |
+| Recorded traffic, later key theft | Decrypt old sessions | Fresh ephemeral keys per session give forward secrecy |
+
+Out of scope: a compromised OS or rooted phone, a malicious paired peer, and traffic analysis of sizes and timing.
+
+## Options reviewed
+
+Each decision below lists the options considered, with the chosen one first.
+
+| Decision | Options | Choice and why |
+| --- | --- | --- |
+| App language and UI | **Kotlin + Compose**; Flutter; React Native; Kotlin Multiplatform | Kotlin + Compose. Native access to NSD, Keystore, CameraX and services with no bridge. Flutter and React Native add a layer exactly where this app is platform-heavy. |
+| Where the protocol lives | **Rust core via UniFFI**; pure Kotlin | Rust. Memory-safe, unit-testable on a laptop, portable to iOS or desktop. Cost: an NDK build (cargo-ndk) and about 1–2 MB of `.so` per ABI. Pure Kotlin is the simpler fallback (see Risks). |
+| Secure channel | **Noise Framework**; TLS 1.3 with pinned self-signed certs; hand-rolled ECDH + AEAD | Noise. Built for pinned raw public keys, small, and has formal analyses of its patterns. TLS works but certificate plumbing adds bulk for no gain. Hand-rolled schemes are where bugs live. |
+| Noise library | **`snow` (Rust)**; Signal's `noise-java` fork; newer Kotlin ports | `snow`: active, rev-34 complete except the fallback modifier, widely used. It is unaudited ([snow](https://github.com/mcginty/snow)), so wrap it with test vectors and fuzzing. |
+| Cipher suite | **25519 / ChaChaPoly / BLAKE2s**; P-256 / AES-GCM | 25519 + ChaChaPoly: constant-time and fast on phones without AES instructions. |
+| Pairing | **QR code + one-time secret**; 6-digit code via PAKE; SAS comparison after plain `XX`; Bluetooth; NFC | QR primary, code fallback. A plain SAS check is weak: a man-in-the-middle can grind ephemeral keys until two 6-digit codes collide (about 2^20 tries) unless the protocol adds a commitment round. A PAKE gives the attacker one guess per attempt. |
+| Transport | **TCP on the LAN**; UDP + custom reliability; WebRTC; Wi-Fi Direct; Wi-Fi Aware | TCP: reliable, ordered, simple. WebRTC drags in signalling and ICE for no benefit on one LAN. Wi-Fi Direct and Aware are flaky across vendors; keep them as later fallbacks. |
+| Discovery | **NsdManager (DNS-SD/mDNS)**; UDP broadcast; addresses from the QR only | NSD for reconnects. The QR carries IP and port, so pairing doesn't depend on discovery. |
+| Serialization | **Protobuf (`prost` in the core)**; CBOR; JSON | Protobuf: compact, schema'd, evolvable fields. |
+| Local storage | **Room + SQLCipher**; plain Room with per-field encryption; Jetpack Security | SQLCipher encrypts the whole file, metadata included. Jetpack Security (`security-crypto`) is deprecated ([reference](https://developer.android.com/reference/kotlin/androidx/security/crypto/package-summary)). |
 
 ## Architecture
 
-Five layers, top to bottom:
+The app has five layers. A sans-IO Rust core does every cryptographic operation; Kotlin owns the UI, sockets, discovery and storage.
 
-1. **UI** — Compose screens (Pair, Chats, Files, Settings), ViewModels +
-   StateFlow.
-2. **Kotlin services** — Connections (TCP, outbox), Discovery (NSD, peer
-   tags), Pairing UI (QR, camera), Repository (Room DAOs).
-3. **UniFFI bindings** — bytes and events cross here.
-4. **Rust core** — Noise (`snow`), pairing, wire format (framing, `prost`),
-   key derivation (BLAKE2s, `zeroize`). No sockets.
-5. **Android platform** — Keystore, SQLCipher, NsdManager, sockets bound to
-   the Wi-Fi network.
+*Diagram (text form): "The Rust core does all crypto; Kotlin owns UI, I/O and storage." Phone A, top to bottom:*
+
+1. *UI — Compose screens: Pair, Chats, Files, Settings · ViewModels + StateFlow.*
+2. *Kotlin services — Connections (TCP, outbox) · Discovery (NSD, peer tags) · Pairing UI (QR, camera) · Repository (Room DAOs).*
+3. *UniFFI-generated Kotlin bindings — bytes and events cross here.*
+4. *Rust core (sans-IO, no sockets) — Noise (snow) · Pairing (SPAKE2, PSKs) · Wire format (frames, prost) · Keys (BLAKE2s, zeroize).*
+5. *Android platform — Keystore (StrongBox/TEE) · SQLCipher (encrypted DB) · NsdManager (DNS-SD) · Sockets (Wi-Fi network), linked to Phone B (same app, paired) by TCP + Noise and mDNS.*
+
+Read it top down: a screen action goes through a Kotlin service, crosses the UniFFI bridge into the core, and comes back as bytes for the socket. Kotlin unwraps keys with the Keystore and passes them into the core at startup.
+
+- **Core API (sketch):** `Session.feed(bytes) -> List<Event>`, `Session.send(AppMessage) -> bytes`, `Pairing.startHost()`, `Pairing.join(qr)`. Events: `HandshakeDone(peer)`, `Message(...)`, `NeedsAccept(peerInfo, words)`, `Error(...)`. (As built, see `core/crates/p2p-ffi/src/lib.rs`: `PairingHost`, `PairingJoiner`, `SessionInitiator`, `accept_session`, `SecureSession`, `FrameDecoder`.)
+- **Why sans-IO:** the core can be tested with plain byte arrays, fuzzed, and reused on another platform without touching Android networking.
+- **Threading:** one coroutine per connection reads frames and calls the core; the core is synchronous and holds no global state.
+
+## Pairing protocol
+
+Pairing leaves each phone holding the other's static public key and a shared 32-byte pair secret. Every later connection depends on these.
+
+Each install generates one long-term X25519 static key pair on first launch. Device ID = first 16 bytes of BLAKE2s(static public key). Keys and IDs below are those values.
+
+**Primary path: QR code.** Host = phone A (shows the QR). Joiner = phone B (scans it).
+
+1. A taps **Add device**. It opens a TCP listener on a random port and generates a 32-byte one-time secret `K` (valid 2 minutes, single use).
+2. A shows a QR code: `pairline://pair?v=1&a=<IPv4,IPv6>&p=<port>&s=<A static pub>&k=<K>&n=<A display name>`, binary fields and the name base64url. That fits a QR code with ECC level M.
+3. B scans it and connects to the address and port.
+4. B is the Noise initiator with `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `"pairline-pair-v1"`, A's static key from the QR, and `K` as the PSK. `XK` proves A holds the key in the QR. The PSK proves B saw the QR. B's static key travels encrypted.
+5. Handshake payloads carry a protobuf `Hello`: display name, device model, protocol versions, capabilities.
+6. A shows **"Pair with Bob's Pixel 9?"** with Accept and Decline, plus a 6-digit check code from the handshake hash, which B shows too. This is the backstop against a bystander who photographed the QR. A can then accept.
+7. Both sides derive `pair_secret = BLAKE2s-keyed(handshake_hash, "pair-secret")`, and A sends one encrypted accept-or-decline message. B stores the peer only if A accepted, because a wrong secret fails only at A. Both then store peer key + pair secret + name, and close. `K` is erased whether or not the pairing worked.
+
+**Fallback path: 6-digit code** (camera broken or refused).
+
+1. A shows a 6-digit code and advertises `_pairline-pair._tcp` over NSD for 2 minutes.
+2. B lists nearby pairing hosts; the user picks A and types the code.
+3. Both run SPAKE2 (`spake2` crate, Ed25519 group), with the two device IDs as identities. The output key becomes the PSK for `Noise_XXpsk3`, which exchanges both static keys.
+4. A wrong code makes the handshake fail. A allows 3 failures, then regenerates the code. An attacker's odds are about 3 in a million per code.
+5. Steps 5–7 of the QR path follow unchanged.
+
+Unpairing deletes the peer row and its pair secret on this phone and sends an `Unpair` message over an authenticated session if the peer is reachable.
+
+## Reconnection, sessions and wire protocol
+
+Paired phones find each other with DNS-SD and open a fresh Noise session every time they connect, so each session has its own ephemeral keys.
+
+**Discovery.** While the app is open, each phone registers `_pairline._tcp` with a random instance name (`pairline-<8 random hex>`, new each launch). The TXT record holds `v=1` and `t=<tag>`, where `tag = first 8 bytes of BLAKE2s-keyed(pair_secret, floor(unix_time / 600))`. A phone publishes one tag per paired peer, up to the TXT size limit. Peers recognise each other by tag; anyone else sees random strings that change every 10 minutes. On a match, the phone with the lower device ID connects, which avoids duplicate connections.
+
+**Handshake.** `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, as in WireGuard, prologue `"pairline-session-v1"`, PSK = `pair_secret`. The initiator already knows the responder's static key, so it is one round trip. The responder looks up the initiator's decrypted static key in its peer table and drops unknown keys silently.
+
+**Framing.** TCP stream of frames: `u16 length (big-endian) || Noise ciphertext`, at most 65,535 bytes (the Noise message limit). Each plaintext is one protobuf `Envelope`:
+
+| Message | Purpose |
+| --- | --- |
+| `Hello` | Versions, capabilities, display name (first message each way) |
+| `Text` | Message ID (UUIDv7), body, timestamp |
+| `Ack` | Delivered message IDs |
+| `FileOffer` / `FileAccept` / `FileReject` | Name, size, MIME type, BLAKE3 hash |
+| `FileChunk` | Offer ID, offset, up to 60 KiB of data |
+| `FileDone` | Offer ID; receiver checks the hash |
+| `Ping` / `Pong` | Keep-alive every 30 s; drop after 3 misses |
+| `Rekey` | Both sides call `rekey()` after 2^20 messages or 1 GiB |
+| `Unpair` / `Close` | Teardown |
+| `PairDecision` | Host's accept/decline, sent once after pairing |
+
+**Versioning.** The prologue and `Hello` carry the protocol version. New protobuf fields are optional; a breaking change bumps the prologue string, so old and new builds fail cleanly at the handshake.
+
+**Reliability.** Unacked texts sit in an outbox and resend after reconnect. Message IDs make duplicates harmless. File transfers resume from the last acked offset.
+
+## Key storage and data at rest
+
+One hardware-backed Keystore key protects everything else. App data on disk is ciphertext.
+
+1. **Wrapping key:** AES-256-GCM in `AndroidKeyStore`, non-exportable, in StrongBox when the phone has it and the TEE otherwise.
+2. **Identity key:** the X25519 static private key is created in software, because `snow` needs the raw scalar. It is stored only after AES-GCM wrapping with the Keystore key. Keystore's own X25519 support can't feed `snow`, and it isn't on every device.
+3. **Database key:** a random 32-byte SQLCipher passphrase, wrapped the same way. SQLCipher holds peers, pair secrets, messages and the outbox.
+4. **Received files:** written to app-private storage by default. An explicit **Save** copies a file out through the Storage Access Framework; after that, it is the user's.
+5. **In memory:** the Rust core keeps keys in `zeroize` types and wipes session keys on close. Kotlin passes key material as `ByteArray` and clears it after use, never as `String`.
+
+**Optional app lock:** a second Keystore key that requires biometric or device-credential authentication (`setUserAuthenticationRequired`). It gates opening the database. Without it, data is protected while the phone is locked but readable by anyone who unlocks it.
+
+**Backup:** exclude the database and wrapped keys from Auto Backup and device transfer (`dataExtractionRules`). Keystore keys don't move between phones, so a restored copy would be unusable anyway. On a new phone, users pair again.
+
+## Android platform concerns
+
+The biggest platform constraint is Android 17's local-network permission. Apps targeting API 37 need the runtime permission `ACCESS_LOCAL_NETWORK` for any LAN traffic, including accepting inbound TCP ([Android docs](https://developer.android.com/privacy-and-security/local-network-permission)).
+
+**Permissions**
+
+| Permission | Why | Applies on | When asked |
+| --- | --- | --- | --- |
+| `ACCESS_LOCAL_NETWORK` (runtime, NEARBY_DEVICES group) | Listen, connect, NSD | Android 17+ (API 37). Older versions need only `INTERNET`. | First pairing, with a rationale screen; skipped below API 37 |
+| `CAMERA` (runtime) | Scan the pairing QR code | All versions | When the joiner taps Scan |
+| `POST_NOTIFICATIONS` (runtime) | Notification for the foreground service and incoming messages | Android 13+ (API 33); granted automatically below | After first pairing |
+| `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE` | Sockets; know when Wi-Fi changes | All versions | Install time |
+| `FOREGROUND_SERVICE` + a type permission | Keep long transfers alive in the background | All versions; service types mandatory from Android 14 (API 34) | Install time |
+| `NEARBY_WIFI_DEVICES` (runtime) | Hotspot fallback | Android 13+; below that, likely `ACCESS_FINE_LOCATION` with location on (verify) | When the user picks Use my hotspot |
+
+NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off connections. This app must also listen for inbound connections, so it needs the full permission anyway.
+
+**Lifecycle**
+
+- Listen and advertise only while the app is in the foreground. This is the simplest battery and privacy story.
+- A file transfer or open chat that goes to the background moves into a foreground service with a visible notification. The service type is likely `connectedDevice`; confirm its prerequisite permissions against current docs before building.
+- Stop the listener and NSD registration on `onStop` when nothing is running.
+
+**Network quirks**
+
+- **Client isolation** on guest, hotel and many office networks blocks phone-to-phone traffic. Detect it as a pairing timeout and offer **Use my hotspot**: A starts `LocalOnlyHotspot`, and the QR also carries the SSID and password so B joins with `WifiNetworkSpecifier`. This likely needs `NEARBY_WIFI_DEVICES` (verify).
+- **Several networks:** bind sockets to the Wi-Fi `Network` (`Network.bindSocket`) so traffic never leaks to mobile data. Detect VPNs that capture LAN traffic and tell the user.
+- **Addresses change:** the QR lists all current addresses (IPv4 and IPv6 non-link-local); reconnects always rediscover via NSD, never reuse stored IPs.
+- **NSD reliability** varies by vendor. Add a manual retry, and fall back to scanning a fresh QR, which carries the address.
+
+**Older Android versions (API 26–36)**
+
+- Declare every permission in the manifest, but request only those that exist on the running version (`Build.VERSION.SDK_INT` checks).
+- NSD is buggier on older versions. Queue service resolves so only one runs at a time; I believe Android 13 and earlier reject concurrent resolves (verify). Test on older Samsung and Xiaomi builds.
+- Many older phones have no StrongBox; the TEE fallback covers them.
+- The Rust core ships its own crypto, so encryption behaves identically on every version.
+- Confirm that the pinned Compose and AndroidX versions still support minSdk 26.
 
 ## Phased roadmap
 
-| Phase | Adds | Server | Cost at family scale |
+The app ships in four phases. Phase 1 needs no servers; each later phase adds one capability and at most one kind of server.
+
+| Phase | Adds | Server | Cost |
 | --- | --- | --- | --- |
-| 1 | LAN-only pairing, messages and files | None | €0 |
-| 2 | Internet connections via iroh (direct QUIC, relay fallback; Noise runs inside) | iroh relay on a VPS | about €5–20/month |
-| 3 | Audio/video calls with WebRTC, signalled over Noise; LAN first, then STUN + TURN | Cloudflare TURN | 1,000 GB/month free |
-| 4 (optional) | Offline delivery: mailbox, push wake-up, Olm Double Ratchet (`vodozemac`) | Cloudflare Worker + UnifiedPush/FCM | free tier at first |
+| 1 · LAN only | QR pairing, Noise; messages and files; same Wi-Fi only | None | €0/month |
+| 2 · Internet | iroh: direct QUIC; relay when needed; Noise inside iroh | iroh relay (VPS) | about €5–20/month |
+| 3 · Calls | WebRTC media; 3a: LAN, no server; 3b: STUN + TURN | Cloudflare TURN | 1,000 GB/month free |
+| 4 · Offline | Mailbox, opt-in; push wake-up; Double Ratchet | Worker + push | free tier at first |
 
-## Android notes
+Phases ship in order; each ends with a security review. Phase 1 is the design in the sections above. Phases 2–4 are below; costs are for friends-and-family scale.
 
-- Ask only for permissions that exist on the running version.
-- Listen and advertise only in the foreground; long transfers move to a
-  foreground service.
-- Client isolation on guest/office Wi-Fi blocks phone-to-phone traffic; the
-  fallback is a `LocalOnlyHotspot` started by the host.
-- Two build flavours: `play` (ML Kit QR scanning, FCM push) and `foss`
-  (ZXing, UnifiedPush only, no Google libraries) for F-Droid.
+## Internet connectivity (phase 2)
+
+Phase 2 lets paired phones reach each other anywhere, using [iroh](https://docs.rs/crate/iroh/latest) 1.x inside the Rust core. Iroh dials peers by public key, tries a direct QUIC connection by hole punching, and falls back to a relay server.
+
+- **Expect a relay share:** an independent 2026 measurement of a similar system found hole punching succeeds about 70% of the time ([Trautwein et al., IMC '26](https://arxiv.org/abs/2604.12484)). Plan for 10–30% of connections going through a relay.
+- **Pairing additions:** the QR code (and the code fallback's handshake payload) also carries the host's iroh endpoint ID and home relay URL. Pairing itself stays in person.
+- **Noise stays on top:** the existing `IKpsk2` session runs inside one iroh QUIC stream. Pinned keys and the wire protocol are then the same on LAN and internet, and a relay only ever sees Noise ciphertext. The cost is double encryption, which is small.
+- **Transport abstraction:** Kotlin's connection manager gains a second transport. It prefers the LAN TCP path when NSD finds the peer and uses iroh otherwise. Whether iroh's own local discovery could replace the NSD path is unverified.
+- **Reachability:** the phone is reachable only while the app is open, or during a foreground service. Phase 4 handles delivery to closed apps.
+- **Privacy cost:** the relay operator sees IP addresses, timing and volume, never content. Self-hosting keeps that metadata in your hands.
+- **Mobile data:** add a setting for "internet connections on Wi-Fi only".
+
+## Audio and video (phase 3)
+
+Calls use WebRTC for media, signalled over the existing Noise channel. They ship LAN-only first, then over the internet.
+
+- **Why WebRTC:** it brings echo cancellation, jitter buffers, congestion control and Opus/VP8/H.264 codecs. Building those on raw iroh streams would take months. Use a prebuilt `libwebrtc` Android package.
+- **Signalling:** SDP offers, answers and ICE candidates travel as new `Envelope` messages (`CallOffer`, `CallAnswer`, `IceCandidate`, `CallEnd`) over the authenticated Noise session.
+- **End-to-end authentication:** each side's DTLS certificate fingerprint is inside the SDP, so it arrives over Noise. A relay or TURN server can't swap in its own keys, and media stays encrypted end to end via DTLS-SRTP.
+- **Phase 3a, LAN only:** ICE with host candidates only. No STUN or TURN, no server. Offered only when both phones are connected over the LAN transport.
+- **Phase 3b, internet:** add [Cloudflare's free STUN](https://developers.cloudflare.com/realtime/turn/faq/) and Cloudflare TURN for calls that can't connect directly. TURN credentials are short-lived and issued per call.
+- **Cost guardrails:** voice is about 30 MB per relayed hour, so always allow it. 720p video is about 1.35 GB per relayed hour (estimates at ~32 kbps and ~1.5 Mbps), so relayed video starts at a lower bitrate and the app can cap it.
+- **Why not the iroh relay:** iroh relays are built for reliability, not real-time media. I believe they carry traffic over TCP, which adds lag under packet loss (unverified).
+- **New permissions:** `RECORD_AUDIO` and `CAMERA` at call time, `MODIFY_AUDIO_SETTINGS`, and a foreground service of the microphone/camera type during calls.
+
+## Offline delivery (phase 4, optional)
+
+Phase 4 lets a message reach a phone whose app is closed or offline. Each user can switch it on or off; with it off, the app behaves as in phase 2.
+
+- **Mailbox:** a Cloudflare Worker with one Durable Object per mailbox. It stores opaque encrypted blobs until the recipient fetches them, then deletes them. Blobs expire after 30 days.
+- **Mailbox addressing:** each pair derives a mailbox ID and an access token from `pair_secret`. The server never learns device keys or names. It sees only IP addresses, blob sizes and timing.
+- **Wake-up, one code path via [UnifiedPush](https://unifiedpush.org/developers/intro/):** the app registers with a distributor and gets an endpoint URL. When a blob arrives, the mailbox Worker sends a content-free Web Push (RFC 8030/8291, encrypted) to that URL. No extra server is needed.
+  - **Play build:** bundles FCM as the default distributor, so users install nothing extra. The Worker then also needs a Firebase service-account key.
+  - **FOSS build:** uses whatever distributor the user has (ntfy, self-hosted or at ntfy.sh, or others).
+  - **No distributor:** a WorkManager check every 15 minutes (Android's minimum interval). Slower, but needs no infrastructure.
+- **Asynchronous encryption:** Noise needs both phones online to start a session. Mailbox messages use an Olm (Double Ratchet) session from [`vodozemac`](https://github.com/matrix-org/vodozemac) (Apache-2.0). The session is established live during pairing, so no prekey server is needed.
+- **vodozemac trade-offs, accepted:**
+  - No post-quantum protection; libsignal has PQXDH and SPQR but is AGPL.
+  - Olm v1 uses 64-bit message authentication tags.
+  - A February 2026 disclosure showed its key agreement doesn't reject all-zero X25519 outputs. In-person, authenticated key exchange makes this unexploitable here, but the app adds its own check and pins a patched release ([Matrix analysis](https://matrix.org/blog/2026/02/analysis-of-reported-issues-in-vodozemac/)).
+  - Last formal audit 2022 ([Least Authority](https://leastauthority.com/blog/audit-of-matrix-vodozemac/)).
+- **Live path unchanged:** when both phones are online they still talk directly over Noise. The mailbox is only a fallback and fills the same outbox and ack flow.
+- **Abuse limits:** per-mailbox quotas on size, count and rate, so the free tier can't be exhausted.
+
+## Hosting and costs
+
+At friends-and-family scale the servers should cost €0–20 a month, mostly the iroh relay. Avoid AWS and Google Cloud for relays: their per-GB egress charges grow with every relayed byte.
+
+| Server | Phase | Home | Cost at small scale | Cost driver at scale |
+| --- | --- | --- | --- | --- |
+| iroh relay | 2 | n0 public relays for testing, then a budget VPS with ~20 TB traffic, or [n0's hosted relay](https://iroh.computer/services/hosting) at $19/month + usage | €0 (testing), then about €5–20/month | Relayed messages and files; add a VPS per region |
+| STUN | 3b | Cloudflare | Free and unlimited | None |
+| TURN | 3b | [Cloudflare Realtime TURN](https://developers.cloudflare.com/realtime/pricing/) | First 1,000 GB/month free | $0.05/GB after that (relayed video, ~$0.07 per relayed hour) |
+| Mailbox | 4 | Cloudflare Workers + Durable Objects | Free tier | Requests and storage; blobs are deleted after fetch |
+| Push | 4 | FCM / UnifiedPush | Free | None |
+
+For comparison, AWS charges about $0.09/GB after 100 GB free each month ([rates](https://egresscost.com/aws/data-transfer-pricing)). That is about $0.12 per relayed video hour, and more for relays that run all day.
+
+VPS prices moved a lot in 2026: Hetzner, the usual budget pick, raised prices twice. Compare Hetzner, OVH and Netcup when you buy, and check the included traffic, not just the monthly price.
+
+The relay, mailbox and TURN configuration should all be settings that can be changed. Anyone running the open-source app can then point it at their own servers.
 
 ## Licensing
 
-MPL-2.0. Dependencies must be MIT, Apache-2.0, MPL-2.0 or similarly
-permissive (enforced by `cargo deny`); AGPL/GPL-only libraries such as
-`libsignal` are excluded.
+The app is licensed under MPL-2.0: anyone who distributes changes to its files must publish those changes, but the code can be combined with other code under other terms ([MPL 2.0 FAQ](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)). This is not legal advice.
 
-## Known risks
+- **Dependencies fit:** snow, spake2, iroh, prost, vodozemac and the AndroidX libraries are MIT or Apache-2.0; UniFFI is MPL-2.0 itself. AGPL and GPL-only libraries are excluded, which rules out `libsignal`.
+- **GPL reuse:** MPL-2.0 is GPL-compatible by default, so GPL projects can reuse the code.
+- **Servers:** MPL applies only when software is distributed, so a modified relay or mailbox run as a service needn't be published. If that matters for the mailbox Worker, license that component under AGPL-3.0 separately.
+- **Two build flavours:**
+  - **Play build:** ML Kit for QR scanning, FCM as the default push distributor.
+  - **FOSS build for F-Droid:** ZXing for QR scanning, UnifiedPush only, no Google libraries.
+- **Future iOS port:** MPL is believed to be App Store-compatible, whereas GPL-family licences are not (unverified).
+- **Housekeeping:** add an SPDX header to every source file; check dependency licences in CI with `cargo-deny` and a Gradle licence plugin; choose a DCO or CLA before accepting outside contributions (only a CLA allows relicensing later).
 
-- `snow` and `spake2` have no formal third-party audit: mitigate with test
-  vectors, interop tests, fuzzing and an external review before release.
-- No post-quantum protection in any phase yet.
-- Vendor NSD bugs: the QR path carries addresses so pairing does not depend on
-  discovery.
+## Libraries and tooling
+
+Pin exact versions at project start. The ones named here were current as of this writing.
+
+| Layer | Library / tool | Role |
+| --- | --- | --- |
+| Rust core | [`snow`](https://github.com/mcginty/snow) 0.10 | Noise handshakes and transport |
+| Rust core | [`spake2`](https://docs.rs/spake2) 0.4 (RustCrypto) | Code-based pairing fallback; unaudited, like `snow` |
+| Rust core | `blake2`, `blake3`, `zeroize`, `getrandom` | Tag and key derivation, file hashes, key hygiene, randomness |
+| Rust core | `prost` (+ `protox` at build time) | Protobuf wire messages |
+| Bridge | [UniFFI](https://github.com/mozilla/uniffi-rs) 0.33 + `cargo-ndk` | Kotlin bindings, builds for arm64-v8a, armeabi-v7a, x86_64 |
+| App | Kotlin 2.x, Coroutines + Flow | Language, concurrency |
+| App | Jetpack Compose + Material 3, Navigation | UI |
+| App | Hilt | Dependency injection |
+| App | `java.net` / `java.nio` sockets on `Dispatchers.IO` (or Ktor network) | TCP listener and client |
+| App | `NsdManager` | DNS-SD advertise and discover |
+| App | Room + `net.zetetic:sqlcipher-android` | Encrypted database |
+| App | Android Keystore (`javax.crypto` + `KeyGenParameterSpec`) | Wrapping keys |
+| App | CameraX + ML Kit barcode scanning (bundled model) | QR scan; swap in ZXing for a Play-services-free build |
+| App | ZXing `core` | QR generation |
+| Test | `cargo test`, `cargo-fuzz`, Noise test vectors | Core correctness, fuzzing the frame and handshake parsers |
+| Test | JUnit, Turbine, two emulators on one host network | App and end-to-end pairing tests |
+
+**Build settings:** minSdk 26 (Android 8, about 99% of active devices; minSdk 29 would reach about 94%), targetSdk 37, R8 on, 16 KB page-aligned native libraries ([distribution data, Oct 2026](https://composables.com/android-distribution-chart)).
+
+**Later phases add:** `iroh` 1.x (phase 2), a prebuilt `libwebrtc` for Android (phase 3), and `vodozemac` plus the UnifiedPush client, with FCM in the Play build only (phase 4).
+
+## Risks, open questions and build order
+
+The main risks are unaudited crypto crates and Wi-Fi networks that block phone-to-phone traffic. Both have a fallback planned.
+
+**Risks**
+
+- **Unaudited libraries:** neither `snow` nor `spake2` has a formal third-party audit. Mitigate with official Noise test vectors, interop tests against a second implementation (for example Go `flynn/noise`), fuzzing, and an external review before release.
+- **Rust build complexity:** NDK toolchains, ABI splits and UniFFI version bumps cost time. If that outweighs the benefit, the fallback is pure Kotlin: a maintained Noise port on the JCA (X25519 and ChaCha20-Poly1305 are in Conscrypt), with the same protocol and wire format.
+- **Client isolation:** common on public and office Wi-Fi. The hotspot fallback covers it, at the cost of one more permission and a clumsier flow.
+- **Vendor NSD bugs:** the QR path doesn't depend on NSD, but reconnects do. Plan device-lab testing on Samsung, Xiaomi and Pixel.
+
+**Open questions**
+
+- Which payloads beyond text, files and calls matter (sync, location, something else)? That decides chunking and priorities.
+- Post-quantum: is hybrid ML-KEM needed? It would have to cover pairing, Noise sessions and the phase 4 ratchet together; vodozemac has no post-quantum mode today.
+- Should more than two devices share a conversation (groups)? That would point to MLS rather than pairwise sessions.
+
+**Build order (phase 1)**
+
+1. Rust core: Noise wrapper, framing, protobuf, state machine; tests and fuzzing on a laptop. *(Done.)*
+2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; app skeleton started.)*
+3. Keystore wrapping, SQLCipher, peer table. *(Keystore wrapping done.)*
+4. QR pairing end to end, including the Accept prompt and the 6-digit check code.
+5. NSD discovery with rotating tags; `IKpsk2` reconnects.
+6. Messaging UI, outbox and acks.
+7. File transfer with resume.
+8. Code fallback (SPAKE2), hotspot fallback, foreground service.
+9. External security review, then beta.
+
+Phases 2–4 follow the roadmap above. Each ends with its own security review before release.
+
+**Sources:** [Android local network permission](https://developer.android.com/privacy-and-security/local-network-permission) · [snow](https://github.com/mcginty/snow) · [spake2](https://docs.rs/spake2) · [UniFFI](https://github.com/mozilla/uniffi-rs) · [androidx.security.crypto](https://developer.android.com/reference/kotlin/androidx/security/crypto/package-summary) · [Noise Protocol Framework](https://noiseprotocol.org/)
