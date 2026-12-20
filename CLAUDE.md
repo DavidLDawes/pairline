@@ -46,20 +46,21 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 - Keep `p2p-core` sans-IO and free of platform code. Key material in `zeroize` types; Kotlin clears `ByteArray` keys after use and never puts keys in `String`s.
 - New Rust dependencies must pass `cargo deny check`.
 
-## Status (as of 2026-12-08)
+## Status (as of 2026-12-20)
 
 Done:
 - Rust core: keys, framing, QR pairing with host accept/decline, sessions with rekeying; 18 tests, clippy clean, cargo-deny clean.
 - UniFFI bindings generate cleanly for Kotlin.
 - Android skeleton: module layout, flavours, manifest permissions, backup exclusions, Keystore-wrapped identity, a screen showing the device ID.
+- CI is active: both workflows pass, and `assemblePlayDebug assembleFossDebug` builds in CI (cargo-ndk 4.1, NDK pinned as `ndk` in `libs.versions.toml`).
 
 Not yet verified:
-- **The Android build has never run** (the authoring environment could not reach Google's Maven). Expect to fix plugin or library versions in `android/gradle/libs.versions.toml` on the first build. AndroidX versions there (`activityCompose`, `coreKtx`, `lifecycle`) were chosen conservatively; bump to current.
-- `cargo ndk --platform 26` flag syntax depends on the installed cargo-ndk version.
+- The app has never been installed or run on a device or emulator.
+- No local Android build yet. AndroidX versions (`activityCompose`, `coreKtx`, `lifecycle`) were chosen conservatively; bump to current.
 
 ## Next steps
 
-1. Get `./gradlew assemblePlayDebug assembleFossDebug` green locally and in CI.
+1. Run the debug APK on an emulator; set up a local Android build.
 2. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
    - bare app connecting two emulators by typed IP using `FramedConnection` + `SessionInitiator`/`accept_session`;
    - SQLCipher database + peer table (Room + `net.zetetic:sqlcipher-android`), passphrase wrapped by `KeyWrapper`;

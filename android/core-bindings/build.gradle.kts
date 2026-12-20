@@ -5,8 +5,9 @@
 // and src/main/kotlin/generated (both git-ignored), which AGP picks up as
 // ordinary sources.
 //
-// Needs: Rust, `cargo install cargo-ndk`, the Android Rust targets, and an
-// NDK (ANDROID_NDK_HOME, or the NDK inside the Android SDK).
+// Needs: Rust, `cargo install cargo-ndk` and the Android Rust targets. The
+// NDK is the one pinned as `ndk` in libs.versions.toml; AGP finds it in the
+// Android SDK (installing it if missing) and cargo-ndk is pointed at it.
 
 import org.gradle.internal.os.OperatingSystem
 
@@ -17,6 +18,7 @@ plugins {
 android {
     namespace = "io.github.davidldawes.pairline.core"
     compileSdk = 37
+    ndkVersion = libs.versions.ndk.get()
 
     defaultConfig {
         minSdk = 26
@@ -40,6 +42,7 @@ val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 val generatedDir = layout.projectDirectory.dir("src/main/kotlin/generated")
 val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
 val release = providers.gradleProperty("rustRelease").map { it.toBoolean() }.orElse(false)
+val ndkDir = androidComponents.sdkComponents.ndkDirectory
 
 val cargoNdkBuild by tasks.registering(Exec::class) {
     group = "rust"
@@ -54,6 +57,12 @@ val cargoNdkBuild by tasks.registering(Exec::class) {
     args += listOf("build", "-p", "p2p-ffi", "--lib")
     if (release.get()) args += "--release"
     commandLine(args)
+    doFirst {
+        // Same NDK as AGP, whatever ANDROID_NDK_HOME/ROOT say in the shell.
+        val ndk = ndkDir.get().asFile.absolutePath
+        environment("ANDROID_NDK_HOME", ndk)
+        environment("ANDROID_NDK_ROOT", ndk)
+    }
 }
 
 val hostLibName = when {

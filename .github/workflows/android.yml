@@ -12,9 +12,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -30,16 +30,15 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
+      # The NDK version is pinned in android/gradle/libs.versions.toml; the
+      # build points cargo-ndk at it, installing it if the runner lacks it.
       - name: Build both flavours
         working-directory: android
-        run: |
-          # The runner image ships an NDK; point cargo-ndk at it.
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          ./gradlew --no-daemon assemblePlayDebug assembleFossDebug
+        run: ./gradlew --no-daemon assemblePlayDebug assembleFossDebug
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: debug-apks
           path: android/app/build/outputs/apk/**/*.apk
