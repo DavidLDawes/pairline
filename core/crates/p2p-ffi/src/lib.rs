@@ -157,24 +157,33 @@ impl From<proto::Hello> for PeerHello {
     }
 }
 
-/// What to store for a newly paired peer (once accepted).
+/// The other device, once the pairing handshake completes: show its name and
+/// the check code. It isn't paired until the host accepts; the pair secret
+/// comes with that decision.
 #[derive(uniffi::Record)]
-pub struct PairedPeer {
+pub struct PairingCandidate {
     pub peer_static: Vec<u8>,
-    pub pair_secret: Vec<u8>,
     pub check_code: String,
     pub hello: PeerHello,
 }
 
-impl From<pairing::PairingResult> for PairedPeer {
+impl From<pairing::PairingResult> for PairingCandidate {
     fn from(r: pairing::PairingResult) -> Self {
         Self {
             peer_static: r.peer_static.to_vec(),
-            pair_secret: r.pair_secret.to_vec(),
             check_code: r.check_code,
             hello: r.peer_hello.into(),
         }
     }
+}
+
+/// The host's decision, ready to send.
+#[derive(uniffi::Record)]
+pub struct HostDecision {
+    /// Send this framed, then close the connection.
+    pub message: Vec<u8>,
+    /// On Accept: the new pair secret, to store with the peer. Null on Decline.
+    pub pair_secret: Option<Vec<u8>>,
 }
 
 // ---------- pairing ----------
@@ -239,9 +248,9 @@ impl PairingHost {
         Ok(host.read_first(&message)?)
     }
 
-    /// Handle message 3; show the result's name and check code, then call
+    /// Handle message 3; show the candidate's name and check code, then call
     /// [`Self::decide`].
-    pub fn read_final(&self, message: Vec<u8>) -> R<PairedPeer> {
+    pub fn read_final(&self, message: Vec<u8>) -> R<PairingCandidate> {
         let host = self
             .host
             .lock()
@@ -253,15 +262,27 @@ impl PairingHost {
         Ok(result.into())
     }
 
-    /// Encrypt the user's Accept/Decline decision; send it framed, then close.
-    pub fn decide(&self, accepted: bool) -> R<Vec<u8>> {
+    /// Encrypt the user's Accept/Decline decision. On Accept this generates
+    /// the pair secret to store with the peer.
+    pub fn decide(&self, accepted: bool) -> R<HostDecision> {
         let mut session = self
             .session
             .lock()
             .expect("poisoned")
             .take()
             .ok_or_else(|| state("no session"))?;
-        Ok(session.seal(&pairing::decision(accepted))?)
+        if accepted {
+            let (message, secret) = pairing::seal_accept(&mut session)?;
+            Ok(HostDecision {
+                message,
+                pair_secret: Some(secret.to_vec()),
+            })
+        } else {
+            Ok(HostDecision {
+                message: pairing::seal_decline(&mut session)?,
+                pair_secret: None,
+            })
+        }
     }
 }
 
@@ -277,7 +298,7 @@ pub struct PairingJoiner {
 #[derive(uniffi::Record)]
 pub struct JoinReply {
     pub message: Vec<u8>,
-    pub peer: PairedPeer,
+    pub peer: PairingCandidate,
 }
 
 #[uniffi::export]
@@ -314,15 +335,16 @@ impl PairingJoiner {
         })
     }
 
-    /// Handle the host's decision; store the peer only if this returns true.
-    pub fn read_decision(&self, ciphertext: Vec<u8>) -> R<bool> {
+    /// Handle the host's decision. A non-null result means accepted: store
+    /// the peer with this pair secret. Null means declined.
+    pub fn read_decision(&self, ciphertext: Vec<u8>) -> R<Option<Vec<u8>>> {
         let mut session = self
             .session
             .lock()
             .expect("poisoned")
             .take()
             .ok_or_else(|| state("no session"))?;
-        Ok(pairing::is_accepted(&session.open(&ciphertext)?))
+        Ok(pairing::open_decision(&mut session, &ciphertext)?.map(|s| s.to_vec()))
     }
 }
 
@@ -560,10 +582,13 @@ mod tests {
         let reply = joiner.read_reply(m2).unwrap();
         let host_view = host.read_final(reply.message).unwrap();
         assert_eq!(host_view.check_code, reply.peer.check_code);
-        assert!(joiner.read_decision(host.decide(true).unwrap()).unwrap());
+        let decision = host.decide(true).unwrap();
+        let host_secret = decision.pair_secret.expect("accepted");
+        let joiner_secret = joiner.read_decision(decision.message).unwrap().expect("accepted");
+        assert_eq!(host_secret, joiner_secret);
 
-        let init = SessionInitiator::new(bob_again, ann_pub, reply.peer.pair_secret.clone(), hello("Bob")).unwrap();
-        let store = Arc::new(OnePeer(bob_pub, host_view.pair_secret.clone()));
+        let init = SessionInitiator::new(bob_again, ann_pub, joiner_secret, hello("Bob")).unwrap();
+        let store = Arc::new(OnePeer(bob_pub, host_secret));
         let acc = accept_session(ann_again, init.first_message(), hello("Ann"), store).unwrap();
         let bob_session = init.read_reply(acc.reply).unwrap();
         assert_eq!(bob_session.peer_hello().display_name, "Ann");

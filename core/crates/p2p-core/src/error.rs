@@ -28,6 +28,11 @@ pub enum Error {
     #[error("pairing invite expired")]
     InviteExpired,
 
+    /// A peer sent a message that decrypted but isn't what the protocol
+    /// expects at this point.
+    #[error("malformed message: {0}")]
+    Malformed(&'static str),
+
     /// A call was made in the wrong handshake state.
     #[error("unexpected call: {0}")]
     State(&'static str),

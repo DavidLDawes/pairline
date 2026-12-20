@@ -88,10 +88,10 @@ Each install generates one long-term X25519 static key pair on first launch. Dev
 1. A taps **Add device**. It opens a TCP listener on a random port and generates a 32-byte one-time secret `K` (valid 2 minutes, single use).
 2. A shows a QR code: `pairline://pair?v=1&a=<IPv4,IPv6>&p=<port>&s=<A static pub>&k=<K>&n=<A display name>`, binary fields and the name base64url. That fits a QR code with ECC level M.
 3. B scans it and connects to the address and port.
-4. B is the Noise initiator with `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `"pairline-pair-v1"`, A's static key from the QR, and `K` as the PSK. `XK` proves A holds the key in the QR. The PSK proves B saw the QR. B's static key travels encrypted.
+4. B is the Noise initiator with `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `"pairline-pair-v2"`, A's static key from the QR, and `K` as the PSK. `XK` proves A holds the key in the QR. The PSK proves B saw the QR. B's static key travels encrypted.
 5. Handshake payloads carry a protobuf `Hello`: display name, device model, protocol versions, capabilities.
 6. A shows **"Pair with Bob's Pixel 9?"** with Accept and Decline, plus a 6-digit check code from the handshake hash, which B shows too. This is the backstop against a bystander who photographed the QR. A can then accept.
-7. Both sides derive `pair_secret = BLAKE2s-keyed(handshake_hash, "pair-secret")`, and A sends one encrypted accept-or-decline message. B stores the peer only if A accepted, because a wrong secret fails only at A. Both then store peer key + pair secret + name, and close. `K` is erased whether or not the pairing worked.
+7. A sends one encrypted accept-or-decline message. An acceptance carries `pair_secret`: 32 random bytes A generates when its user taps Accept. B stores the peer only if A accepted, because a wrong secret fails only at A. Both then store peer key + pair secret + name, and close. `K` is erased whether or not the pairing worked. (Version 1 derived `pair_secret` from the handshake hash, which Noise doesn't promise is secret.)
 
 **Fallback path: 6-digit code** (camera broken or refused).
 

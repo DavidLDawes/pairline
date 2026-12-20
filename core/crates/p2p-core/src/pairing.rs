@@ -13,20 +13,22 @@
 //! ```
 //!
 //! `XK` proves the host holds the key in the QR. The PSK proves the joiner saw
-//! the QR. Both sides end with the peer's static key, a shared `pair_secret`
-//! and a 6-digit check code to show on both screens.
+//! the QR. Both sides end with the peer's static key and a 6-digit check code
+//! to show on both screens.
 //!
 //! The joiner cannot tell from the handshake alone whether the host accepted
 //! it (a wrong secret only fails at the host). So both sides switch to a
 //! transport [`Session`], and the host sends one `PairDecision` envelope once
-//! its user taps Accept or Decline. The joiner stores the peer only after
-//! `accepted = true` arrives.
+//! its user taps Accept or Decline ([`seal_accept`], [`seal_decline`]). An
+//! acceptance carries the `pair_secret`: 32 fresh random bytes that become the
+//! PSK of every later session. The joiner stores the peer only when
+//! [`open_decision`] returns that secret.
 
 use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use prost::Message;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::keys::{self, KEY_LEN, StaticKeypair};
 use crate::proto::{Envelope, Hello, PairDecision, envelope::Body};
@@ -34,7 +36,7 @@ use crate::session::Session;
 use crate::{Error, Result, SUITE};
 
 /// Noise prologue for pairing; bump on breaking changes.
-pub const PAIR_PROLOGUE: &[u8] = b"pairline-pair-v1";
+pub const PAIR_PROLOGUE: &[u8] = b"pairline-pair-v2";
 
 /// How long an invite stays valid.
 pub const INVITE_TTL: Duration = Duration::from_secs(120);
@@ -160,14 +162,13 @@ impl PairingInvite {
     }
 }
 
-/// What both sides know after a successful pairing.
+/// What both sides know once the pairing handshake completes, before the
+/// host's decision. The pair secret comes with the decision.
 pub struct PairingResult {
-    /// The peer's static public key; pin it.
+    /// The peer's static public key; pin it once the pairing is accepted.
     pub peer_static: [u8; KEY_LEN],
     /// The peer's `Hello` (name, model, versions).
     pub peer_hello: Hello,
-    /// Shared secret used as the PSK for every later session.
-    pub pair_secret: Zeroizing<[u8; 32]>,
     /// 6-digit code both screens show; users confirm they match.
     pub check_code: String,
 }
@@ -187,14 +188,11 @@ fn finish(hs: &snow::HandshakeState, peer_hello: Hello) -> Result<PairingResult>
         .ok_or(Error::State("no remote static"))?
         .try_into()
         .map_err(|_| Error::State("remote static length"))?;
-    let hh = hs.get_handshake_hash();
-    let pair_secret = keys::derive(hh, b"pair-secret");
-    let code_key = keys::derive(hh, b"check-code");
+    let code_key = keys::derive(hs.get_handshake_hash(), b"check-code");
     let n = u32::from_be_bytes([code_key[0], code_key[1], code_key[2], code_key[3]]) % 1_000_000;
     Ok(PairingResult {
         peer_static,
         peer_hello,
-        pair_secret,
         check_code: format!("{n:06}"),
     })
 }
@@ -274,8 +272,8 @@ impl PairingHost {
     }
 
     /// Handle message 3. On success the caller shows the joiner's name and
-    /// the check code, asks the user to accept, and sends
-    /// [`decision`]`(accepted)` over the returned session.
+    /// the check code, asks the user to accept, and sends [`seal_accept`] or
+    /// [`seal_decline`] over the returned session.
     ///
     /// The invite must still be valid: a handshake started just before the
     /// deadline cannot be finished after it.
@@ -299,17 +297,47 @@ impl PairingHost {
     }
 }
 
-/// The envelope the host sends after its user decides.
-pub fn decision(accepted: bool) -> Envelope {
+fn decision_envelope(accepted: bool, pair_secret: Vec<u8>) -> Envelope {
     Envelope {
-        body: Some(Body::PairDecision(PairDecision { accepted })),
+        body: Some(Body::PairDecision(PairDecision { accepted, pair_secret })),
     }
 }
 
-/// Interpret the joiner's first transport message: `Ok(true)` only for an
-/// explicit acceptance.
-pub fn is_accepted(envelope: &Envelope) -> bool {
-    matches!(envelope.body, Some(Body::PairDecision(PairDecision { accepted: true })))
+/// Host, after its user taps Accept: generate the pair secret and seal the
+/// decision that carries it. Send the result framed, store the secret with
+/// the peer, then close.
+pub fn seal_accept(session: &mut Session) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+    let secret = keys::random_bytes::<32>()?;
+    let mut envelope = decision_envelope(true, secret.to_vec());
+    let sealed = session.seal(&envelope);
+    if let Some(Body::PairDecision(d)) = envelope.body.as_mut() {
+        d.pair_secret.zeroize();
+    }
+    Ok((sealed?, secret))
+}
+
+/// Host, after its user taps Decline (or the prompt times out).
+pub fn seal_decline(session: &mut Session) -> Result<Vec<u8>> {
+    session.seal(&decision_envelope(false, Vec::new()))
+}
+
+/// Joiner: read the host's decision. `Some(secret)` means accepted: store the
+/// peer with this secret. `None` means declined. Anything other than a
+/// well-formed `PairDecision` is an error.
+pub fn open_decision(session: &mut Session, ciphertext: &[u8]) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    let mut envelope = session.open(ciphertext)?;
+    let Some(Body::PairDecision(d)) = envelope.body.as_mut() else {
+        return Err(Error::Malformed("expected PairDecision"));
+    };
+    let raw = Zeroizing::new(std::mem::take(&mut d.pair_secret));
+    if !d.accepted {
+        return Ok(None);
+    }
+    let secret: [u8; 32] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Malformed("pair secret length"))?;
+    Ok(Some(Zeroizing::new(secret)))
 }
 
 /// The phone that scanned the QR code (Noise initiator).
@@ -416,14 +444,53 @@ mod tests {
         assert_eq!(j.peer_static, host_id.public);
         assert_eq!(h.peer_hello.display_name, "Bob");
         assert_eq!(j.peer_hello.display_name, "Ann");
-        assert_eq!(*h.pair_secret, *j.pair_secret);
         assert_eq!(h.check_code, j.check_code);
         assert_eq!(h.check_code.len(), 6);
 
-        let c = hs.seal(&decision(true)).unwrap();
-        assert!(is_accepted(&js.open(&c).unwrap()));
-        let c = hs.seal(&decision(false)).unwrap();
-        assert!(!is_accepted(&js.open(&c).unwrap()));
+        let (c, host_secret) = seal_accept(&mut hs).unwrap();
+        let joiner_secret = open_decision(&mut js, &c).unwrap().expect("accepted");
+        assert_eq!(*host_secret, *joiner_secret);
+        assert_ne!(*host_secret, [0u8; 32]);
+    }
+
+    fn handshake() -> (Session, Session) {
+        let host_id = StaticKeypair::generate().unwrap();
+        let join_id = StaticKeypair::generate().unwrap();
+        let (mut host, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+        let (joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Bob")).unwrap();
+        let m2 = host.read_first(&m1).unwrap();
+        let (m3, _, js) = joiner.read_reply(&m2).unwrap();
+        let (_, hs) = host.read_final(&m3).unwrap();
+        (hs, js)
+    }
+
+    #[test]
+    fn decline_carries_no_secret() {
+        let (mut hs, mut js) = handshake();
+        let c = seal_decline(&mut hs).unwrap();
+        assert!(open_decision(&mut js, &c).unwrap().is_none());
+    }
+
+    #[test]
+    fn pair_secrets_are_fresh() {
+        let (mut hs1, _) = handshake();
+        let (mut hs2, _) = handshake();
+        let (_, a) = seal_accept(&mut hs1).unwrap();
+        let (_, b) = seal_accept(&mut hs2).unwrap();
+        assert_ne!(*a, *b);
+    }
+
+    #[test]
+    fn malformed_decisions_are_rejected() {
+        // Accepted, but the secret has the wrong length.
+        let (mut hs, mut js) = handshake();
+        let c = hs.seal(&decision_envelope(true, vec![1u8; 16])).unwrap();
+        assert!(open_decision(&mut js, &c).is_err());
+
+        // Not a PairDecision at all.
+        let (mut hs, mut js) = handshake();
+        let c = hs.seal(&Envelope::default()).unwrap();
+        assert!(open_decision(&mut js, &c).is_err());
     }
 
     #[test]

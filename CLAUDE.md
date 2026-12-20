@@ -10,7 +10,7 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
 
 - `proto/envelope.proto` — wire messages; compiled into Rust by `p2p-core/build.rs` (protox, no `protoc` needed).
 - `core/` — Rust workspace (MSRV 1.88, edition 2024).
-  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3` + `PairDecision`), `session` (`Noise_IKpsk2`, auto-rekey). Never opens sockets or touches storage.
+  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3`; the host's `PairDecision` carries the random `pair_secret`), `session` (`Noise_IKpsk2`, auto-rekey). Never opens sockets or touches storage.
   - `crates/p2p-ffi` — UniFFI bindings; library name `pairline_core`, Kotlin package `io.github.davidldawes.pairline.core`; `uniffi-bindgen` binary.
   - `crates/p2p-testkit` — in-memory end-to-end tests over re-chunked framed streams.
   - `fuzz/` — cargo-fuzz targets (nightly, outside the workspace).
@@ -42,7 +42,7 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 
 - Every source file starts with `// SPDX-License-Identifier: MPL-2.0` (or the comment syntax of its language).
 - Commits carry a DCO sign-off (`git commit -s`). The initial scaffold commit does not.
-- Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the prologue (`pairline-pair-v1`, `pairline-session-v1` → `-v2`).
+- Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the affected prologue (now `pairline-pair-v2`, `pairline-session-v1`).
 - Keep `p2p-core` sans-IO and free of platform code. Key material in `zeroize` types; Kotlin clears `ByteArray` keys after use and never puts keys in `String`s.
 - New Rust dependencies must pass `cargo deny check`.
 

@@ -27,15 +27,16 @@ fn pair_then_reconnect_and_chat() {
         let paired = pair_in_memory(&ann, &bob, chunk).unwrap();
         assert_eq!(paired.host.peer_static, bob.public);
         assert_eq!(paired.joiner.peer_static, ann.public);
+        assert_eq!(*paired.host_secret, *paired.joiner_secret);
 
         // Later: Bob connects to Ann using what each stored at pairing.
         let mut to_ann = Pipe::new(chunk);
         let mut to_bob = Pipe::new(chunk);
-        let bob_secret = paired.joiner.pair_secret.clone();
+        let bob_secret = paired.joiner_secret.clone();
         let (init, m1) = SessionInitiator::start(&bob, &ann.public, &bob_secret, &hello("Bob")).unwrap();
         to_ann.send(&m1).unwrap();
 
-        let ann_peers = [(bob.public, paired.host.pair_secret.clone())];
+        let ann_peers = [(bob.public, paired.host_secret.clone())];
         let accepted = respond(&ann, &to_ann.recv().unwrap(), &hello("Ann"), |k| {
             ann_peers
                 .iter()
@@ -67,7 +68,7 @@ fn stranger_cannot_open_a_session() {
 
     // Eve knows Ann's public key but was never paired.
     let (_init, m1) = SessionInitiator::start(&eve, &ann.public, &[0u8; 32], &hello("Eve")).unwrap();
-    let ann_peers = [(bob.public, paired.host.pair_secret.clone())];
+    let ann_peers = [(bob.public, paired.host_secret.clone())];
     let result = respond(&ann, &m1, &hello("Ann"), |k| {
         ann_peers
             .iter()
