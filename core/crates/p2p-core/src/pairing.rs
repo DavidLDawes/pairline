@@ -276,9 +276,15 @@ impl PairingHost {
     /// Handle message 3. On success the caller shows the joiner's name and
     /// the check code, asks the user to accept, and sends
     /// [`decision`]`(accepted)` over the returned session.
+    ///
+    /// The invite must still be valid: a handshake started just before the
+    /// deadline cannot be finished after it.
     pub fn read_final(mut self, msg3: &[u8]) -> Result<(PairingResult, Session)> {
         if !self.got_first {
             return Err(Error::State("read_final before read_first"));
+        }
+        if self.is_expired() {
+            return Err(Error::InviteExpired);
         }
         let mut hs = self.hs.take().ok_or(Error::State("pairing host already used"))?;
         let mut buf = vec![0u8; MAX_NOISE_MSG];
@@ -444,6 +450,23 @@ mod tests {
 
         let (_joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Bob")).unwrap();
         assert!(fake_host.read_first(&m1).is_err());
+    }
+
+    #[test]
+    fn expired_invite_cannot_finish() {
+        let host_id = StaticKeypair::generate().unwrap();
+        let join_id = StaticKeypair::generate().unwrap();
+        let (mut host, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+        let (joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Bob")).unwrap();
+        let m2 = host.read_first(&m1).unwrap();
+        let (m3, _, _) = joiner.read_reply(&m2).unwrap();
+
+        // The deadline passes between messages 1 and 3.
+        let Some(past) = Instant::now().checked_sub(INVITE_TTL + Duration::from_secs(1)) else {
+            return; // clock too close to its origin to backdate; nothing to test
+        };
+        host.created = past;
+        assert!(matches!(host.read_final(&m3), Err(Error::InviteExpired)));
     }
 
     #[test]
