@@ -1,6 +1,9 @@
 # Versions current as of December 2026. Bump together; CI builds both flavours.
 [versions]
 agp = "9.1.1"
+# Android NDK for the Rust core (cargo-ndk) and AGP's stripping. r28+ aligns
+# native libraries to 16 KB pages by default.
+ndk = "30.0.16248370"
 kotlin = "2.3.20"
 composeBom = "2026.09.00"
 activityCompose = "1.11.0"

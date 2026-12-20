@@ -7,6 +7,7 @@ plugins {
 android {
     namespace = "io.github.davidldawes.pairline"
     compileSdk = 37
+    ndkVersion = libs.versions.ndk.get()
 
     defaultConfig {
         applicationId = "io.github.davidldawes.pairline"
