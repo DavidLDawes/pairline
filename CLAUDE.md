@@ -48,6 +48,8 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 
 ## Status (as of 2026-12-20)
 
+**Hand-off in progress:** read `WIP.md` first. It lists what's left from the 2026-12-20 session, in order. Delete it once caught up.
+
 Done:
 - Rust core: keys, framing, QR pairing (v2: the host's `PairDecision` carries a random `pair_secret`), sessions with rekeying; 22 tests, clippy clean, cargo-deny clean.
 - Pairing hardening: the 120 s invite deadline applies to message 3 too; the bindings wipe key buffers passed in from Kotlin.
