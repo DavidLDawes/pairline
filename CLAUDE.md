@@ -20,7 +20,7 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
   - `core-bindings` — Exec tasks run `cargo ndk` (→ `src/main/jniLibs`) and `uniffi-bindgen` (→ `src/main/kotlin/generated`) before `preBuild`; both outputs are git-ignored. Uses JNA (`@aar`).
   - `data` — `KeyWrapper` (Keystore AES-256-GCM, StrongBox if present), `IdentityStore`.
   - `net` — `FramedConnection` (TCP + core framing).
-- `ci/github-workflows/` — GitHub Actions workflows, **not yet active** (see below).
+- `.github/workflows/` — GitHub Actions: `rust.yml` (fmt, clippy, tests, cargo-deny) and `android.yml` (both debug flavours).
 - `server/` — empty until phase 2.
 
 ## Commands
@@ -59,15 +59,14 @@ Not yet verified:
 
 ## Next steps
 
-1. Enable CI: `git mv ci/github-workflows .github/workflows`, commit, push (the authoring tool lacked permission to write workflow files).
-2. Get `./gradlew assemblePlayDebug assembleFossDebug` green locally and in CI.
-3. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
+1. Get `./gradlew assemblePlayDebug assembleFossDebug` green locally and in CI.
+2. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
    - bare app connecting two emulators by typed IP using `FramedConnection` + `SessionInitiator`/`accept_session`;
    - SQLCipher database + peer table (Room + `net.zetetic:sqlcipher-android`), passphrase wrapped by `KeyWrapper`;
    - QR pairing screens end to end (host: ServerSocket + `PairingHost`, ZXing QR; joiner: CameraX scanner + `PairingJoiner`), Accept prompt with check code, `ACCESS_LOCAL_NETWORK` request on API 37+;
    - NSD discovery with rotating TXT tags (`_pairline._tcp`), reconnects;
    - messaging UI, outbox and acks; file transfer with resume; SPAKE2 code fallback; hotspot fallback; foreground service.
-4. Add official Noise test vectors and an interop test against a second Noise implementation.
+3. Add official Noise test vectors and an interop test against a second Noise implementation.
 
 ## Open questions (owner: David)
 
