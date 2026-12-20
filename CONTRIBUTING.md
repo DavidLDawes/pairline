@@ -26,7 +26,7 @@ Every source file starts with an SPDX identifier:
 
 Only add dependencies whose licences are compatible with MPL-2.0
 distribution. `cargo deny check` (see `core/deny.toml`) enforces this for Rust;
-the Android build runs a licence report. AGPL and GPL-only libraries are not
+a Gradle licence report for Android dependencies is planned. AGPL and GPL-only libraries are not
 accepted.
 
 ## Before opening a pull request

@@ -1,6 +1,6 @@
 # P2P Encrypted Android App — Architecture
 
-Design document, as of 2026-12-08. Exported from the living design doc; the two
+Design document, as of 2026-12-20. Exported from the living design doc; the two
 diagrams are described in text. For wire-level details, [protocol.md](protocol.md)
 is authoritative where the two differ.
 
@@ -324,10 +324,10 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 
 **Build order (phase 1)**
 
-1. Rust core: Noise wrapper, framing, protobuf, state machine; tests and fuzzing on a laptop. *(Done.)*
-2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; app skeleton started.)*
+1. Rust core: Noise wrapper, framing, protobuf, state machine; tests and fuzzing on a laptop. *(Done; pairing moved to v2 with a host-chosen pair secret. Official Noise test vectors and an interop test still to add.)*
+2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; app skeleton builds in CI but has not run on a device.)*
 3. Keystore wrapping, SQLCipher, peer table. *(Keystore wrapping done.)*
-4. QR pairing end to end, including the Accept prompt and the 6-digit check code.
+4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Core protocol done; screens not started.)*
 5. NSD discovery with rotating tags; `IKpsk2` reconnects.
 6. Messaging UI, outbox and acks.
 7. File transfer with resume.

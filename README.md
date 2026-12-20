@@ -7,9 +7,10 @@ directly over the local network using the [Noise Protocol
 Framework](https://noiseprotocol.org/), with no accounts and no servers.
 Internet connections, calls and optional offline delivery come in later phases.
 
-> **Status:** early development (phase 1). The Rust protocol core works and is
-> tested; the Android app is a skeleton. Not ready for real use, and not yet
-> security-reviewed.
+> **Status:** early development (phase 1). The Rust protocol core (QR pairing,
+> sessions, rekeying) works and is tested, and CI builds both Android flavours.
+> The Android app is still a skeleton that shows the device ID; phones can't
+> pair or chat yet. Not ready for real use, and not yet security-reviewed.
 
 ## Layout
 
@@ -51,7 +52,16 @@ cd android
 ```
 
 The `core-bindings` module builds the Rust core for each ABI with `cargo-ndk`
-and generates the Kotlin bindings with UniFFI as part of the Gradle build.
+and generates the Kotlin bindings with UniFFI as part of the Gradle build. The
+NDK version is pinned as `ndk` in `android/gradle/libs.versions.toml`; Gradle
+installs it if missing and points `cargo-ndk` at it.
+
+**On Windows**, the Rust toolchain needs Visual Studio Build Tools with the
+C++ workload and a Windows SDK. Run cargo from PowerShell or cmd: Git Bash's
+`link` command can shadow the MSVC linker.
+
+**CI** (`.github/workflows/`) runs formatting, clippy, tests and `cargo deny`
+for the core, and builds both debug APKs on every pull request.
 
 ## Documents
 
