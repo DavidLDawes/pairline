@@ -10,7 +10,7 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
 
 - `proto/envelope.proto` — wire messages; compiled into Rust by `p2p-core/build.rs` (protox, no `protoc` needed).
 - `core/` — Rust workspace (MSRV 1.88, edition 2024).
-  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3` + `PairDecision`), `session` (`Noise_IKpsk2`, auto-rekey). Never opens sockets or touches storage.
+  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3`; the host's `PairDecision` carries the random `pair_secret`), `session` (`Noise_IKpsk2`, auto-rekey). Never opens sockets or touches storage.
   - `crates/p2p-ffi` — UniFFI bindings; library name `pairline_core`, Kotlin package `io.github.davidldawes.pairline.core`; `uniffi-bindgen` binary.
   - `crates/p2p-testkit` — in-memory end-to-end tests over re-chunked framed streams.
   - `fuzz/` — cargo-fuzz targets (nightly, outside the workspace).
@@ -42,30 +42,38 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 
 - Every source file starts with `// SPDX-License-Identifier: MPL-2.0` (or the comment syntax of its language).
 - Commits carry a DCO sign-off (`git commit -s`). The initial scaffold commit does not.
-- Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the prologue (`pairline-pair-v1`, `pairline-session-v1` → `-v2`).
+- Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the affected prologue (now `pairline-pair-v2`, `pairline-session-v1`).
 - Keep `p2p-core` sans-IO and free of platform code. Key material in `zeroize` types; Kotlin clears `ByteArray` keys after use and never puts keys in `String`s.
 - New Rust dependencies must pass `cargo deny check`.
 
 ## Status (as of 2026-12-20)
 
+**Hand-off in progress:** read `WIP.md` first. It lists what's left from the 2026-12-20 session, in order. Delete it once caught up.
+
 Done:
-- Rust core: keys, framing, QR pairing with host accept/decline, sessions with rekeying; 18 tests, clippy clean, cargo-deny clean.
+- Rust core: keys, framing, QR pairing (v2: the host's `PairDecision` carries a random `pair_secret`), sessions with rekeying; 22 tests, clippy clean, cargo-deny clean.
+- Pairing hardening: the 120 s invite deadline applies to message 3 too; the bindings wipe key buffers passed in from Kotlin.
 - UniFFI bindings generate cleanly for Kotlin.
 - Android skeleton: module layout, flavours, manifest permissions, backup exclusions, Keystore-wrapped identity, a screen showing the device ID.
-- CI is active: both workflows pass, and `assemblePlayDebug assembleFossDebug` builds in CI (cargo-ndk 4.1, NDK pinned as `ndk` in `libs.versions.toml`).
+- CI is active: both workflows pass, and `assemblePlayDebug assembleFossDebug` builds in CI (cargo-ndk 4.1, NDK pinned as `ndk` in `libs.versions.toml`). A one-off failure resolving the Kotlin Compose plugin was fixed by re-running the job.
+- Design review applied to `docs/design.md`: per-direction discovery tags (include the sender's device ID), adjacent-window acceptance, instance-name rotation, one-way-discovery fallback, and replay handling for session message 1 (also in `docs/protocol.md`).
 
 Not yet verified:
 - The app has never been installed or run on a device or emulator.
 - No local Android build yet. AndroidX versions (`activityCompose`, `coreKtx`, `lifecycle`) were chosen conservatively; bump to current.
 
+Local setup notes (Windows):
+- The MSVC Rust toolchain needs Visual Studio Build Tools with the C++ workload **and a Windows SDK**. Without the SDK, rustc can't locate MSVC's `link.exe` and falls back to Git's `/usr/bin/link`, failing with `link: extra operand`.
+- On the machine where this was last attempted (2026-12-20), rustup is installed per user but the Windows SDK, cargo-ndk and the Android SDK are not. Work moved to a machine with working tools.
+
 ## Next steps
 
-1. Run the debug APK on an emulator; set up a local Android build.
+1. Set up a local toolchain (Rust + Windows SDK on Windows, cargo-ndk, Android SDK with `platforms;android-37`, `emulator`, `system-images;android-37;google_apis;x86_64` and the pinned NDK), then run the debug APK on an emulator.
 2. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
    - bare app connecting two emulators by typed IP using `FramedConnection` + `SessionInitiator`/`accept_session`;
    - SQLCipher database + peer table (Room + `net.zetetic:sqlcipher-android`), passphrase wrapped by `KeyWrapper`;
    - QR pairing screens end to end (host: ServerSocket + `PairingHost`, ZXing QR; joiner: CameraX scanner + `PairingJoiner`), Accept prompt with check code, `ACCESS_LOCAL_NETWORK` request on API 37+;
-   - NSD discovery with rotating TXT tags (`_pairline._tcp`), reconnects;
+   - NSD discovery with rotating per-direction TXT tags (`_pairline._tcp`), reconnects; count a peer as connected only after its first valid transport message (replay rule);
    - messaging UI, outbox and acks; file transfer with resume; SPAKE2 code fallback; hotspot fallback; foreground service.
 3. Add official Noise test vectors and an interop test against a second Noise implementation.
 

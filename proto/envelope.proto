@@ -96,4 +96,7 @@ message Close {
 // the new peer only after receiving accepted = true.
 message PairDecision {
   bool accepted = 1;
+  // Present only when accepted: 32 random bytes from the host, used as the
+  // PSK of every later session between the two devices.
+  bytes pair_secret = 2;
 }

@@ -1,4 +1,7 @@
-# Pairline protocol, version 1
+# Pairline protocol
+
+Pairing is version 2 (`pairline-pair-v2`); sessions are version 1
+(`pairline-session-v1`).
 
 This is the wire protocol as implemented in `core/crates/p2p-core`. Any
 change to bytes on the wire must update this file in the same pull request.
@@ -43,7 +46,7 @@ invite being created; any failure burns it.
 
 ### Handshake
 
-`Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-pair-v1`, PSK =
+`Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-pair-v2`, PSK =
 `k`. The joiner is the initiator and uses the host static key from the invite.
 
 ```
@@ -52,21 +55,28 @@ host -> joiner : e, ee              payload: host Hello
 joiner -> host : s, se, psk         payload: joiner Hello
 ```
 
-After the handshake, with `h` the final handshake hash:
-
-- `pair_secret = derive(h, "pair-secret")`
-- `check_code` = first 4 bytes of `derive(h, "check-code")` as a big-endian
-  `u32`, modulo 1,000,000, shown as 6 digits.
+After the handshake, with `h` the final handshake hash, `check_code` = first
+4 bytes of `derive(h, "check-code")` as a big-endian `u32`, modulo 1,000,000,
+shown as 6 digits.
 
 Both screens show the peer's name and the check code.
 
 ### Decision
 
 Both sides switch to Noise transport mode. When the host's user taps Accept
-or Decline, the host sends one transport message containing
-`Envelope { pair_decision: { accepted } }`, then closes. The joiner stores the
-peer only on `accepted = true`. (A wrong secret fails only at the host, so the
-joiner cannot otherwise tell.)
+or Decline, the host sends one transport message, then closes:
+
+- Accept: `Envelope { pair_decision: { accepted: true, pair_secret } }`, where
+  `pair_secret` is 32 fresh random bytes from the host.
+- Decline: `Envelope { pair_decision: { accepted: false } }`, with no secret.
+
+The joiner stores the peer only on `accepted = true` with a 32-byte
+`pair_secret`; any other message is an error. (A wrong secret fails only at
+the host, so the joiner cannot otherwise tell.)
+
+Version 1 derived `pair_secret` from the handshake hash. Noise doesn't
+promise that the hash is secret, so version 2 has the host choose the secret
+and send it encrypted.
 
 Each side stores: peer static key, `pair_secret`, peer display name.
 
@@ -110,5 +120,8 @@ that envelope.
 ## Versioning
 
 `Hello.protocol_version` is `1`. New protobuf fields must be optional. A
-breaking change bumps the prologue strings (`-v2`), so mismatched builds fail
-cleanly at the handshake.
+breaking change bumps the affected prologue string (`-v2`, `-v3`, ...), so
+mismatched builds fail cleanly at the handshake.
+
+History: pairing v2 moved `pair_secret` from a handshake-hash derivation into
+the host's `PairDecision`.

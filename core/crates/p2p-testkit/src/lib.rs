@@ -8,6 +8,7 @@ use p2p_core::keys::StaticKeypair;
 use p2p_core::pairing::{self, PairingHost, PairingInvite, PairingJoiner, PairingResult};
 use p2p_core::proto::Hello;
 use p2p_core::{PROTOCOL_VERSION, Result};
+use zeroize::Zeroizing;
 
 /// A `Hello` with just a display name.
 pub fn hello(name: &str) -> Hello {
@@ -60,6 +61,9 @@ impl Pipe {
 pub struct Paired {
     pub host: PairingResult,
     pub joiner: PairingResult,
+    /// The pair secret each side stores (equal on success).
+    pub host_secret: Zeroizing<[u8; 32]>,
+    pub joiner_secret: Zeroizing<[u8; 32]>,
 }
 
 /// Run a full QR pairing, including the host's accept decision, over
@@ -81,12 +85,15 @@ pub fn pair_in_memory(host_id: &StaticKeypair, joiner_id: &StaticKeypair, chunk:
 
     // Host user compares check codes and taps Accept.
     assert_eq!(host_result.check_code, joiner_result.check_code);
-    to_joiner.send(&host_session.seal(&pairing::decision(true))?)?;
-    let decision = joiner_session.open(&to_joiner.recv().expect("decision"))?;
-    assert!(pairing::is_accepted(&decision));
+    let (decision, host_secret) = pairing::seal_accept(&mut host_session)?;
+    to_joiner.send(&decision)?;
+    let joiner_secret =
+        pairing::open_decision(&mut joiner_session, &to_joiner.recv().expect("decision"))?.expect("host accepted");
 
     Ok(Paired {
         host: host_result,
         joiner: joiner_result,
+        host_secret,
+        joiner_secret,
     })
 }
