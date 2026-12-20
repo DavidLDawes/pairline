@@ -37,8 +37,9 @@ pairline://pair?v=1&a=<addrs>&p=<port>&s=<host static>&k=<secret>&n=<name>
 | `k` | One-time 32-byte secret, base64url (no padding) |
 | `n` | Host display name, UTF-8 then base64url (no padding) |
 
-Unknown fields are ignored. The secret is valid for 120 seconds and for one
-handshake attempt; any failure burns it.
+Unknown fields are ignored. The secret is valid for one handshake attempt,
+which must finish (message 3 read by the host) within 120 seconds of the
+invite being created; any failure burns it.
 
 ### Handshake
 
@@ -88,6 +89,10 @@ responder -> initiator : e, ee, se, psk     payload: responder Hello
 
 The responder reads message 1, looks up the initiator's static key in its
 paired-peer table, and only then sets the PSK. Unknown keys get no reply.
+
+Message 1 can be replayed. A responder treats the peer as connected only
+after the first valid transport message, and does not drop an existing
+session for that peer before then.
 
 Discovery (DNS-SD service `_pairline._tcp`, rotating TXT tags) is specified
 in the design document and not yet implemented here.

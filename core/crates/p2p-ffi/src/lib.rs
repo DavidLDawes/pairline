@@ -13,7 +13,7 @@ use p2p_core::keys::{self, StaticKeypair};
 use p2p_core::pairing::{self, PairingInvite};
 use p2p_core::proto::{self, Envelope, envelope::Body};
 use p2p_core::session::{self, Session};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 uniffi::setup_scaffolding!();
 
@@ -62,7 +62,9 @@ fn key32(bytes: &[u8], what: &str) -> R<[u8; 32]> {
 // ---------- identity ----------
 
 /// A device's static key pair. Kotlin wraps `private_key` with an Android
-/// Keystore key before storing it, and clears the array after use.
+/// Keystore key before storing it, and clears the array after use. Functions
+/// that take an `Identity` wipe their copy of `private_key` once it is
+/// loaded (the transfer buffers UniFFI uses are outside our control).
 #[derive(uniffi::Record)]
 pub struct Identity {
     pub public_key: Vec<u8>,
@@ -70,8 +72,11 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn keypair(&self) -> R<StaticKeypair> {
-        Ok(StaticKeypair::from_parts(&self.private_key, &self.public_key)?)
+    /// Load the key pair, wiping this copy of the private key.
+    fn into_keypair(mut self) -> R<StaticKeypair> {
+        let keypair = StaticKeypair::from_parts(&self.private_key, &self.public_key);
+        self.private_key.zeroize();
+        Ok(keypair?)
     }
 }
 
@@ -206,7 +211,7 @@ impl PairingHost {
     /// Start hosting on `addrs`:`port` (the listener Kotlin already opened).
     #[uniffi::constructor]
     pub fn new(identity: Identity, addrs: Vec<String>, port: u16, hello: PeerHello) -> R<Arc<Self>> {
-        let (host, invite) = pairing::PairingHost::new(&identity.keypair()?, addrs, port, &(&hello).into())?;
+        let (host, invite) = pairing::PairingHost::new(&identity.into_keypair()?, addrs, port, &(&hello).into())?;
         Ok(Arc::new(Self {
             host: Mutex::new(Some(host)),
             session: Mutex::new(None),
@@ -280,7 +285,7 @@ impl PairingJoiner {
     #[uniffi::constructor]
     pub fn new(identity: Identity, invite_uri: String, hello: PeerHello) -> R<Arc<Self>> {
         let invite = PairingInvite::from_uri(&invite_uri)?;
-        let (joiner, m1) = pairing::PairingJoiner::start(&identity.keypair()?, &invite, &(&hello).into())?;
+        let (joiner, m1) = pairing::PairingJoiner::start(&identity.into_keypair()?, &invite, &(&hello).into())?;
         Ok(Arc::new(Self {
             joiner: Mutex::new(Some(joiner)),
             session: Mutex::new(None),
@@ -386,9 +391,10 @@ pub struct SessionInitiator {
 impl SessionInitiator {
     #[uniffi::constructor]
     pub fn new(identity: Identity, peer_static: Vec<u8>, pair_secret: Vec<u8>, hello: PeerHello) -> R<Arc<Self>> {
+        let pair_secret = Zeroizing::new(pair_secret);
         let secret = Zeroizing::new(key32(&pair_secret, "pair secret")?);
         let (init, m1) = session::SessionInitiator::start(
-            &identity.keypair()?,
+            &identity.into_keypair()?,
             &key32(&peer_static, "peer key")?,
             &secret,
             &(&hello).into(),
@@ -431,9 +437,10 @@ pub fn accept_session(
     hello: PeerHello,
     peers: Arc<dyn PeerStore>,
 ) -> R<AcceptedSession> {
-    let accepted = session::respond(&identity.keypair()?, &message, &(&hello).into(), |pk| {
+    let accepted = session::respond(&identity.into_keypair()?, &message, &(&hello).into(), |pk| {
         peers
             .pair_secret(pk.to_vec())
+            .map(Zeroizing::new)
             .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
             .map(Zeroizing::new)
     })?;

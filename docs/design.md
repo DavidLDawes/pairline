@@ -107,9 +107,17 @@ Unpairing deletes the peer row and its pair secret on this phone and sends an `U
 
 Paired phones find each other with DNS-SD and open a fresh Noise session every time they connect, so each session has its own ephemeral keys.
 
-**Discovery.** While the app is open, each phone registers `_pairline._tcp` with a random instance name (`pairline-<8 random hex>`, new each launch). The TXT record holds `v=1` and `t=<tag>`, where `tag = first 8 bytes of BLAKE2s-keyed(pair_secret, floor(unix_time / 600))`. A phone publishes one tag per paired peer, up to the TXT size limit. Peers recognise each other by tag; anyone else sees random strings that change every 10 minutes. On a match, the phone with the lower device ID connects, which avoids duplicate connections.
+**Discovery.** While the app is open, each phone registers `_pairline._tcp` with a random instance name (`pairline-<8 random hex>`). The TXT record holds `v=1` and `t=<tags>`. For each paired peer, `tag = first 8 bytes of BLAKE2s-keyed(pair_secret, "discovery" || sender device ID || window)`, where `window = floor(unix_time / 600)` as a big-endian `u64`. A phone publishes one tag per paired peer, up to the TXT size limit. Peers recognise each other by tag; anyone else sees random strings that change every 10 minutes. On a match, the phone with the lower device ID connects, which avoids duplicate connections.
+
+- **Tags differ by direction.** The sender's device ID is in the input, so two paired phones never publish the same tag. Without it, an observer could link any two phones showing a matching tag and learn who is paired with whom.
+- **Clock skew.** A receiver accepts tags for the previous, current and next window, so phone clocks may differ by up to 10 minutes.
+- **Rotate everything together.** At each window boundary, re-register under a new random instance name, so the old and new tags can't be linked through a name that stayed the same. Addresses and the mDNS host name can still link them; the threat model accepts that on a shared LAN.
+- **One-way discovery.** If the lower-ID phone doesn't connect within a few seconds of the higher-ID phone seeing its tag, the higher-ID phone connects instead. NSD often works in only one direction.
+- **Leaks:** the number of tags shows roughly how many peers a phone has. Pad to a fixed count with random tags if that matters.
 
 **Handshake.** `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, as in WireGuard, prologue `"pairline-session-v1"`, PSK = `pair_secret`. The initiator already knows the responder's static key, so it is one round trip. The responder looks up the initiator's decrypted static key in its peer table and drops unknown keys silently.
+
+**Replays.** Message 1 can be recorded and replayed: the responder will answer it, though the attacker can't finish the session. So a responder treats a peer as connected only once the first valid transport message arrives from it, and never drops an existing session for that peer before then. The initiator's `Hello` in message 1 is protected only by the two static keys, not forward secret, so it carries nothing beyond what pairing already exchanged.
 
 **Framing.** TCP stream of frames: `u16 length (big-endian) || Noise ciphertext`, at most 65,535 bytes (the Noise message limit). Each plaintext is one protobuf `Envelope`:
 
