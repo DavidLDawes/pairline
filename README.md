@@ -9,8 +9,10 @@ Internet connections, calls and optional offline delivery come in later phases.
 
 > **Status:** early development (phase 1). The Rust protocol core (QR pairing,
 > sessions, rekeying) works and is tested, and CI builds both Android flavours.
-> The Android app is still a skeleton that shows the device ID; phones can't
-> pair or chat yet. Not ready for real use, and not yet security-reviewed.
+> The Android app can pair two phones with a text invite, connect them by typed
+> IP address and exchange texts, tested between two emulators. QR scanning and
+> automatic discovery come next. Not ready for real use, and not yet
+> security-reviewed.
 
 ## Layout
 
@@ -50,6 +52,7 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 sdkmanager --install "ndk;30.0.16248370"
 cd android
 ./gradlew assemblePlayDebug assembleFossDebug
+./gradlew :net:testDebugUnitTest      # networking tests, on the host
 ```
 
 The `core-bindings` module builds the Rust core for each ABI with `cargo-ndk`
@@ -63,7 +66,8 @@ C++ workload and a Windows SDK. Run cargo from PowerShell or cmd: Git Bash's
 `link` command can shadow the MSVC linker.
 
 **CI** (`.github/workflows/`) runs formatting, clippy, tests and `cargo deny`
-for the core, and builds both debug APKs on every pull request.
+for the core, runs the Android networking tests and builds both debug APKs on
+every pull request.
 
 ## Documents
 

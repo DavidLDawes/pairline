@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MPL-2.0
+package io.github.davidldawes.pairline.net
+
+import io.github.davidldawes.pairline.core.CoreException
+import io.github.davidldawes.pairline.core.Identity
+import io.github.davidldawes.pairline.core.PeerHello
+import io.github.davidldawes.pairline.core.PeerStore
+import io.github.davidldawes.pairline.core.SessionInitiator
+import io.github.davidldawes.pairline.core.generateIdentity
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+/** Two phones over real localhost sockets and the real Rust core. */
+class LoopbackTest {
+    private class Phone(name: String) : PeerStore {
+        private val identity = generateIdentity()
+        private val secrets = ConcurrentHashMap<String, ByteArray>()
+        val publicKey: ByteArray = identity.publicKey
+        val device = LocalDevice(PeerHello(name, "test", 1u)) {
+            Identity(identity.publicKey.copyOf(), identity.privateKey.copyOf())
+        }
+
+        fun save(peer: NewPeer) {
+            secrets[key(peer.peerStatic)] = peer.pairSecret.copyOf()
+        }
+
+        override fun pairSecret(peerStatic: ByteArray): ByteArray? = secrets[key(peerStatic)]
+
+        val isPaired get() = secrets.isNotEmpty()
+
+        private fun key(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private val ann = Phone("Ann")
+    private val bob = Phone("Bob")
+
+    private fun server() = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    private fun ServerSocket.endpoint() = Endpoint("127.0.0.1", localPort)
+
+    private fun test(block: suspend CoroutineScope.() -> Unit) = runBlocking(Dispatchers.Default) {
+        withTimeout(30_000) { block() }
+    }
+
+    /** Ann hosts, Bob joins; returns what each side was told. */
+    private suspend fun CoroutineScope.pair(accept: Boolean): Pair<Boolean, Boolean> {
+        val invite = CompletableDeferred<String>()
+        val hostCode = CompletableDeferred<String>()
+        val joinCode = CompletableDeferred<String>()
+        val hosting = async {
+            hostPairing(server(), listOf("127.0.0.1"), ann.device, { invite.complete(it) }, {
+                assertEquals("Bob", it.hello.displayName)
+                hostCode.complete(it.checkCode)
+                assertEquals(joinCode.await(), it.checkCode)
+                accept
+            }, ann::save)
+        }
+        val joined = joinPairing(invite.await(), null, bob.device, {
+            assertEquals("Ann", it.hello.displayName)
+            joinCode.complete(it.checkCode)
+        }, bob::save)
+        return hosting.await() to joined
+    }
+
+    private suspend fun connectBobToAnn(endpoint: Endpoint) =
+        PeerConnection.open(endpoint, bob.device, ann.publicKey, bob.pairSecret(ann.publicKey)!!)
+
+    @Test
+    fun pairThenChatBothWays() = test {
+        assertEquals(true to true, pair(accept = true))
+
+        val server = server()
+        val accepted = Channel<PeerConnection>(Channel.UNLIMITED)
+        val listening = launch { SessionListener(ann.device, ann).run(server) { accepted.trySend(it) } }
+        val bobSide = connectBobToAnn(server.endpoint())
+        val annSide = accepted.receive()
+        assertArrayEquals(bob.publicKey, annSide.peerStatic)
+        assertEquals("Ann", bobSide.peerHello.displayName)
+
+        val annEvents = Channel<PeerEvent>(Channel.UNLIMITED)
+        val bobEvents = Channel<PeerEvent>(Channel.UNLIMITED)
+        val runs = listOf(
+            launch { runCatching { annSide.run { annEvents.send(it) } } },
+            launch { runCatching { bobSide.run { bobEvents.send(it) } } },
+        )
+        repeat(20) { i ->
+            for ((from, fromEvents, toEvents) in listOf(
+                Triple(bobSide, bobEvents, annEvents),
+                Triple(annSide, annEvents, bobEvents),
+            )) {
+                val id = from.sendText("message $i")
+                val text = toEvents.receive() as PeerEvent.TextReceived
+                assertEquals("message $i", text.body)
+                assertArrayEquals(id, text.messageId)
+                assertArrayEquals(id, (fromEvents.receive() as PeerEvent.Delivered).messageIds.single())
+            }
+        }
+
+        // Closing one side ends the other side's run too.
+        bobSide.close()
+        runs.forEach { it.join() }
+        listening.cancelAndJoin()
+        assertTrue(server.isClosed)
+    }
+
+    @Test
+    fun declineStoresNothing() = test {
+        assertEquals(false to false, pair(accept = false))
+        assertFalse(ann.isPaired)
+        assertFalse(bob.isPaired)
+    }
+
+    @Test
+    fun silentConnectionDoesNotUseUpTheInvite() = test {
+        val invite = CompletableDeferred<String>()
+        val server = server()
+        val hosting = async {
+            hostPairing(server, listOf("127.0.0.1"), ann.device, { invite.complete(it) }, { true }, ann::save)
+        }
+        invite.await()
+        withContextIo { Socket("127.0.0.1", server.localPort).close() }
+        assertTrue(joinPairing(invite.await(), server.endpoint(), bob.device, {}, bob::save))
+        assertTrue(hosting.await())
+    }
+
+    @Test
+    fun strangerIsNotAccepted() = test {
+        val server = server()
+        val accepted = Channel<PeerConnection>(Channel.UNLIMITED)
+        val listening = launch { SessionListener(ann.device, ann).run(server) { accepted.trySend(it) } }
+        try {
+            PeerConnection.open(server.endpoint(), bob.device, ann.publicKey, ByteArray(32))
+            fail("stranger connected")
+        } catch (_: IOException) {
+        }
+        assertNull(accepted.tryReceive().getOrNull())
+        listening.cancelAndJoin()
+    }
+
+    @Test
+    fun replayedFirstMessageNeverCountsAsConnected() = test {
+        pair(accept = true)
+        val server = server()
+        val accepted = Channel<PeerConnection>(Channel.UNLIMITED)
+        val listening = launch { SessionListener(ann.device, ann).run(server) { accepted.trySend(it) } }
+
+        val recorded = bob.device.withIdentity {
+            SessionInitiator(it, ann.publicKey, bob.pairSecret(ann.publicKey)!!, bob.device.hello)
+        }.firstMessage()
+        // The attacker replays message 1 and gets a reply, but can only guess
+        // at a transport message.
+        val attacker = FramedConnection.connect(server.endpoint())
+        attacker.send(recorded)
+        attacker.receive()
+        assertNull(withTimeoutOrNull(300) { accepted.receive() })
+        attacker.send(ByteArray(40))
+        try {
+            attacker.receive()
+            fail("listener kept the attacker's connection")
+        } catch (_: IOException) {
+        }
+        assertNull(accepted.tryReceive().getOrNull())
+
+        // The real peer still gets in.
+        connectBobToAnn(server.endpoint()).close()
+        accepted.receive().close()
+        listening.cancelAndJoin()
+    }
+
+    @Test
+    fun wrongPairSecretFailsAtTheInitiator() = test {
+        pair(accept = true)
+        val server = server()
+        val listening = launch { SessionListener(ann.device, ann).run(server) { it.close() } }
+        try {
+            PeerConnection.open(server.endpoint(), bob.device, ann.publicKey, ByteArray(32))
+            fail("connected with the wrong secret")
+        } catch (_: CoreException) {
+        }
+        listening.cancelAndJoin()
+    }
+
+    /** Both ends of a session between the paired phones: Ann's, then Bob's. */
+    private suspend fun CoroutineScope.connected(block: suspend (PeerConnection, PeerConnection) -> Unit) {
+        pair(accept = true)
+        val server = server()
+        val accepted = Channel<PeerConnection>(Channel.UNLIMITED)
+        val listening = launch { SessionListener(ann.device, ann).run(server) { accepted.trySend(it) } }
+        val bobSide = connectBobToAnn(server.endpoint())
+        accepted.receive().use { annSide -> bobSide.use { block(annSide, bobSide) } }
+        listening.cancelAndJoin()
+    }
+
+    @Test
+    fun silentPeerIsDropped() = test {
+        connected { annSide, _ ->
+            // Bob's end stays open but nothing reads it, like a frozen phone.
+            val error = runCatching { withTimeout(5_000) { annSide.run(keepAliveMs = 100) {} } }.exceptionOrNull()
+            assertEquals("the other phone went silent", error?.message)
+        }
+    }
+
+    @Test
+    fun idleConnectionStaysUp() = test {
+        connected { annSide, bobSide ->
+            val annEvents = Channel<PeerEvent>(Channel.UNLIMITED)
+            val runs = listOf(
+                launch { annSide.run(keepAliveMs = 100) { annEvents.send(it) } },
+                // Only Ann pings here; Bob's answers alone must keep it alive.
+                launch { bobSide.run {} },
+            )
+            delay(1_000)
+            assertTrue(runs.all { it.isActive })
+            bobSide.sendText("still here")
+            assertEquals("still here", (annEvents.receive() as PeerEvent.TextReceived).body)
+            runs.forEach { it.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun cancellingInterruptsBlockedReads() = test {
+        val server = server()
+        val hosting = launch {
+            hostPairing(server, listOf("127.0.0.1"), ann.device, {}, { true }, ann::save)
+        }
+        delay(200)
+        withTimeout(2_000) { hosting.cancelAndJoin() }
+        assertTrue(server.isClosed)
+    }
+
+    @Test
+    fun messageIdsAreUuidV7() {
+        val now = 1_765_000_000_123
+        val id = uuidV7(now)
+        assertEquals(now, id.take(6).fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xff) })
+        assertEquals(7, (id[6].toInt() and 0xff) shr 4)
+        assertEquals(2, (id[8].toInt() and 0xff) shr 6)
+        assertFalse(id.contentEquals(uuidV7(now)))
+    }
+
+    private suspend fun withContextIo(block: () -> Unit) = kotlinx.coroutines.withContext(Dispatchers.IO) { block() }
+}

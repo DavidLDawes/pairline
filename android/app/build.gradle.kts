@@ -15,6 +15,11 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+        // The ABIs the Rust core is built for. JNA ships more, and packaging
+        // those would let the app install where the core is missing.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     // play: Google Play build (ML Kit QR scanning, FCM push in phase 4).

@@ -1,67 +1,80 @@
 // SPDX-License-Identifier: MPL-2.0
 package io.github.davidldawes.pairline
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import io.github.davidldawes.pairline.core.deviceId
-import io.github.davidldawes.pairline.data.IdentityStore
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
-/**
- * Phase 1 skeleton: proves the Rust core loads and the identity is created
- * and stored through the Keystore. Pairing and chat screens come next.
- */
+/** Phase 1: pair two phones by text invite and connect them by typed address. */
 class MainActivity : ComponentActivity() {
+    private val model: PairlineViewModel by viewModels()
+    private var lanAllowed by mutableStateOf(false)
+
+    private val askForLan = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            onLanAllowed()
+        } else if (!shouldShowRequestPermissionRationale(LAN_PERMISSION)) {
+            // Android won't show the prompt again, so Settings is the only way.
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+            )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val identities = IdentityStore(applicationContext)
+        // The app only has a light theme, so always use dark system bar icons.
+        val bars = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = bars)
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    Home(identities)
+                    val state by model.state.collectAsState()
+                    HomeScreen(state, model, lanAllowed, onAllowLan = { askForLan.launch(LAN_PERMISSION) })
                 }
             }
         }
     }
-}
 
-@Composable
-private fun Home(identities: IdentityStore) {
-    var status by remember { mutableStateOf("Loading identity…") }
-    LaunchedEffect(Unit) {
-        status = withContext(Dispatchers.IO) {
-            runCatching {
-                val identity = identities.loadOrCreate()
-                identity.privateKey.fill(0)
-                "Device ID\n" + deviceId(identity.publicKey).toHex()
-            }.getOrElse { "Could not load identity: ${it.message}" }
-        }
+    override fun onStart() {
+        super.onStart()
+        if (hasLanAccess()) onLanAllowed() else lanAllowed = false
     }
-    Column(
-        modifier = Modifier.padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Text("Pairline", style = MaterialTheme.typography.headlineMedium)
-        Text(status, style = MaterialTheme.typography.bodyLarge)
+
+    override fun onStop() {
+        super.onStop()
+        // Listen only in the foreground. Rotation restarts it straight away.
+        model.stopListening()
+    }
+
+    private fun onLanAllowed() {
+        lanAllowed = true
+        model.startListening()
+    }
+
+    /** Android 17 (API 37) added a runtime permission for LAN traffic. */
+    private fun hasLanAccess(): Boolean = Build.VERSION.SDK_INT < 37 ||
+        checkSelfPermission(LAN_PERMISSION) == PackageManager.PERMISSION_GRANTED
+
+    private companion object {
+        const val LAN_PERMISSION = Manifest.permission.ACCESS_LOCAL_NETWORK
     }
 }
-
-private fun ByteArray.toHex(): String =
-    joinToString("") { "%02x".format(it) }.chunked(4).joinToString(" ")

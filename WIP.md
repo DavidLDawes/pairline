@@ -5,29 +5,27 @@ status; this file tracks only what is left from that session. Steps are in the
 recommended order. PR #5 is merged, and the local build and the app's first run
 are checked (results are in `CLAUDE.md`).
 
-## 1. Next feature: two emulators connected by typed IP
+## 1. Next feature: SQLCipher database and peer table
 
-The first item of the phase 1 build order in `CLAUDE.md`:
+Two emulators now pair by text invite, connect by typed IP and chat (see
+`CLAUDE.md`). Next in the phase 1 build order:
 
-- One side listens (`ServerSocket`) and calls `accept_session`; the other
-  connects with `FramedConnection` and `SessionInitiator`. For a first test,
-  hard-code a pairing, or do a QR-less pairing by passing the invite URI as
-  text.
-- Targeting API 37 means requesting `ACCESS_LOCAL_NETWORK` at runtime before
-  any LAN traffic. The design doc lists that under QR pairing, but this step
-  already needs it.
-- Emulators are each behind their own NAT. Use `adb forward` on the
-  listener's emulator, and have the other connect to `10.0.2.2:<port>`.
-- Apply the replay rule from `docs/protocol.md`: a peer counts as connected
-  only after its first valid transport message.
+- Move the peer table and messages into Room on SQLCipher, with the passphrase
+  wrapped by `KeyWrapper`. This replaces `PeerTable`, and chats, which are
+  only in memory now, start surviving a restart.
+- Then the outbox: a text sent while disconnected can't be queued yet, and one
+  that was never acknowledged isn't resent.
 
 ## 2. Smaller follow-ups
 
-- Fix the status bar: its icons are white on the app's near-white background,
-  so they can barely be seen (first run, API 37.1 emulator).
-- Limit the packaged ABIs to the three the core is built for (`abiFilters`).
-  JNA's AAR adds `x86`, `armeabi`, `mips` and `mips64`, so the APK claims to
-  support 32-bit x86 but has no `libpairline_core.so` for it.
+- Bind sockets to the Wi-Fi `Network`, as the design asks, so a typed address
+  can't be tried over mobile data.
+- There is no way to unpair a phone in the app yet.
+- `./gradlew lint` fails with `NewApi` errors: the generated bindings call
+  `Reference.reachabilityFence` (API 28) and `KeyWrapper` catches
+  `StrongBoxUnavailableException` (API 28), but minSdk is 26. Run the app on an
+  API 26 emulator to see whether it really breaks there, then fix or baseline
+  them and add lint to CI.
 - Add the official Noise test vectors, and an interop test against a second
   Noise implementation (for example Go `flynn/noise`).
 - Bump the AndroidX versions in `libs.versions.toml` (`activityCompose`,
