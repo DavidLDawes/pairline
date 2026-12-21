@@ -85,12 +85,13 @@ class PeerConnection private constructor(
         }
     }
 
-    /** Send a text; returns its message ID, which a later [PeerEvent.Delivered] names. */
-    suspend fun sendText(body: String, sentAtMs: Long = System.currentTimeMillis()): ByteArray {
-        val id = uuidV7(sentAtMs)
-        send { it.sealText(id, body, sentAtMs) }
-        return id
-    }
+    /**
+     * Send a text of at most [MAX_TEXT_BYTES]. A later [PeerEvent.Delivered]
+     * names its ID (see [newMessageId]). Until then, send it again with the same
+     * ID on the next connection: the other phone stores it once.
+     */
+    suspend fun sendText(messageId: ByteArray, body: String, sentAtMs: Long) =
+        send { it.sealText(messageId, body, sentAtMs) }
 
     private suspend fun handle(message: Incoming, onEvent: suspend (PeerEvent) -> Unit) {
         when (message) {
@@ -113,6 +114,9 @@ class PeerConnection private constructor(
     override fun close() = connection.close()
 
     companion object {
+        /** Longest text in UTF-8, leaving room for the envelope in one Noise message. */
+        const val MAX_TEXT_BYTES = 60 * 1024
+
         /** Connect to a paired peer at a known address. */
         suspend fun open(
             endpoint: Endpoint,
@@ -172,8 +176,8 @@ internal suspend fun <T : Any> handshake(
 
 private val random = SecureRandom()
 
-/** A UUIDv7 (RFC 9562): 48-bit millisecond timestamp, then random bits. */
-internal fun uuidV7(nowMs: Long): ByteArray {
+/** An ID for a new text, a UUIDv7 (RFC 9562): 48-bit millisecond timestamp, then random bits. */
+fun newMessageId(nowMs: Long): ByteArray {
     val id = ByteArray(16).also(random::nextBytes)
     for (i in 0 until 6) id[i] = (nowMs ushr (40 - 8 * i)).toByte()
     id[6] = ((id[6].toInt() and 0x0f) or 0x70).toByte()

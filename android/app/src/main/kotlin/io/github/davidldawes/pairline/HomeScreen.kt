@@ -157,22 +157,19 @@ private fun PeerSection(peer: PeerRow, state: UiState, model: PairlineViewModel)
         state.chats[peer.key].orEmpty().forEach { line ->
             val status = when {
                 !line.mine -> peer.name
-                line.id in state.delivered -> "You (delivered)"
-                else -> "You"
+                line.delivered -> "You (delivered)"
+                else -> "You (waiting)"
             }
             Text("$status: ${line.body}")
         }
-        if (peer.key in state.connected) {
-            var draft by rememberSaveable(peer.key) { mutableStateOf("") }
-            Field(draft, { draft = it }, "Message")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        model.send(peer, draft)
-                        draft = ""
-                    },
-                    enabled = draft.isNotBlank(),
-                ) { Text("Send") }
+        var draft by rememberSaveable(peer.key) { mutableStateOf("") }
+        Field(draft, { draft = it }, "Message")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { if (model.send(peer, draft)) draft = "" },
+                enabled = draft.isNotBlank(),
+            ) { Text("Send") }
+            if (peer.key in state.connected) {
                 OutlinedButton(onClick = { model.disconnect(peer) }) { Text("Disconnect") }
             }
         }

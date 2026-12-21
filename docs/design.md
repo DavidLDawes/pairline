@@ -139,7 +139,7 @@ One hardware-backed Keystore key protects everything else. App data on disk is c
 
 1. **Wrapping key:** AES-256-GCM in `AndroidKeyStore`, non-exportable, in StrongBox when the phone has it and the TEE otherwise.
 2. **Identity key:** the X25519 static private key is created in software, because `snow` needs the raw scalar. It is stored only after AES-GCM wrapping with the Keystore key. Keystore's own X25519 support can't feed `snow`, and it isn't on every device.
-3. **Database key:** a random 32-byte SQLCipher passphrase, wrapped the same way. SQLCipher holds peers, pair secrets, messages and the outbox.
+3. **Database key:** a random 32-byte SQLCipher raw key, wrapped the same way. It stays in memory while the database is open. If it is lost or wrong, opening fails and the file is kept. SQLCipher holds peers, pair secrets, messages and the outbox.
 4. **Received files:** written to app-private storage by default. An explicit **Save** copies a file out through the Storage Access Framework; after that, it is the user's.
 5. **In memory:** the Rust core keeps keys in `zeroize` types and wipes session keys on close. Kotlin passes key material as `ByteArray` and clears it after use, never as `String`.
 
@@ -290,7 +290,7 @@ Pin exact versions at project start. The ones named here were current as of this
 | App | Hilt | Dependency injection |
 | App | `java.net` / `java.nio` sockets on `Dispatchers.IO` (or Ktor network) | TCP listener and client |
 | App | `NsdManager` | DNS-SD advertise and discover |
-| App | Room + `net.zetetic:sqlcipher-android` | Encrypted database |
+| App | Room 3 + `net.zetetic:sqlcipher-android` | Encrypted database |
 | App | Android Keystore (`javax.crypto` + `KeyGenParameterSpec`) | Wrapping keys |
 | App | CameraX | Camera preview and frames for scanning |
 | App | ZXing `core` | QR generation and reading |
@@ -322,10 +322,10 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 
 1. Rust core: Noise wrapper, framing, protobuf, state machine; tests and fuzzing on a laptop. *(Done; pairing moved to v2 with a host-chosen pair secret. Official Noise test vectors and an interop test still to add.)*
 2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; done: two emulators pair, connect by typed IP and chat.)*
-3. Keystore wrapping, SQLCipher, peer table. *(Keystore wrapping done.)*
+3. Keystore wrapping, SQLCipher, peer table. *(Done.)*
 4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Done and checked between two emulators with a simulated camera; not yet on real phones.)*
 5. NSD discovery with rotating tags; `IKpsk2` reconnects.
-6. Messaging UI, outbox and acks.
+6. Messaging UI, outbox and acks. *(Outbox and acks done.)*
 7. File transfer with resume.
 8. Hotspot fallback, foreground service.
 9. External security review, then beta.

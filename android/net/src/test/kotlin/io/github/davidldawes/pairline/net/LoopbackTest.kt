@@ -108,7 +108,8 @@ class LoopbackTest {
                 Triple(bobSide, bobEvents, annEvents),
                 Triple(annSide, annEvents, bobEvents),
             )) {
-                val id = from.sendText("message $i")
+                val id = newMessageId(i.toLong())
+                from.sendText(id, "message $i", sentAtMs = i.toLong())
                 val text = toEvents.receive() as PeerEvent.TextReceived
                 assertEquals("message $i", text.body)
                 assertArrayEquals(id, text.messageId)
@@ -233,7 +234,7 @@ class LoopbackTest {
             )
             delay(1_000)
             assertTrue(runs.all { it.isActive })
-            bobSide.sendText("still here")
+            bobSide.sendText(newMessageId(1), "still here", sentAtMs = 1)
             assertEquals("still here", (annEvents.receive() as PeerEvent.TextReceived).body)
             runs.forEach { it.cancelAndJoin() }
         }
@@ -253,11 +254,11 @@ class LoopbackTest {
     @Test
     fun messageIdsAreUuidV7() {
         val now = 1_765_000_000_123
-        val id = uuidV7(now)
+        val id = newMessageId(now)
         assertEquals(now, id.take(6).fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xff) })
         assertEquals(7, (id[6].toInt() and 0xff) shr 4)
         assertEquals(2, (id[8].toInt() and 0xff) shr 6)
-        assertFalse(id.contentEquals(uuidV7(now)))
+        assertFalse(id.contentEquals(newMessageId(now)))
     }
 
     private suspend fun withContextIo(block: () -> Unit) = kotlinx.coroutines.withContext(Dispatchers.IO) { block() }
