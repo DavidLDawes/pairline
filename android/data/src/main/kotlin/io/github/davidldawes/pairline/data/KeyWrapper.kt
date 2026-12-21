@@ -6,8 +6,8 @@ import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import android.security.keystore.StrongBoxUnavailableException
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -38,14 +38,21 @@ class KeyWrapper(
         return cipher.doFinal(blob, IV_LEN, blob.size - IV_LEN)
     }
 
-    private fun key(): SecretKey {
+    /**
+     * One at a time across all instances: two first uses at once would each
+     * generate a key, and the second would replace the one the first used.
+     */
+    private fun key(): SecretKey = synchronized(KeyWrapper::class.java) {
         val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
-        return try {
-            generate(strongBox = hasStrongBox())
-        } catch (e: StrongBoxUnavailableException) {
-            generate(strongBox = false)
+        if (hasStrongBox()) {
+            try {
+                return generate(strongBox = true)
+            } catch (_: ProviderException) {
+                // StrongBoxUnavailableException, which Android 8 doesn't have.
+            }
         }
+        generate(strongBox = false)
     }
 
     private fun hasStrongBox(): Boolean =

@@ -11,7 +11,7 @@ import io.github.davidldawes.pairline.core.Identity
 import io.github.davidldawes.pairline.core.PeerHello
 import io.github.davidldawes.pairline.core.deviceId
 import io.github.davidldawes.pairline.data.IdentityStore
-import io.github.davidldawes.pairline.data.PeerTable
+import io.github.davidldawes.pairline.data.PairlineStore
 import io.github.davidldawes.pairline.net.Endpoint
 import io.github.davidldawes.pairline.net.LocalDevice
 import io.github.davidldawes.pairline.net.NewPeer
@@ -21,12 +21,14 @@ import io.github.davidldawes.pairline.net.SessionListener
 import io.github.davidldawes.pairline.net.hostPairing
 import io.github.davidldawes.pairline.net.joinPairing
 import io.github.davidldawes.pairline.net.lanAddresses
+import io.github.davidldawes.pairline.net.newMessageId
 import io.github.davidldawes.pairline.net.withServer
 import java.io.IOException
 import java.security.GeneralSecurityException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,7 +39,7 @@ import kotlinx.coroutines.withContext
 /** One paired phone. [key] is its public key in hex. */
 data class PeerRow(val key: String, val name: String, val deviceId: String)
 
-data class ChatLine(val id: String, val body: String, val mine: Boolean)
+data class ChatLine(val id: Long, val body: String, val mine: Boolean, val delivered: Boolean)
 
 sealed interface PairingState {
     data object Idle : PairingState
@@ -66,14 +68,13 @@ data class UiState(
     val connecting: Set<String> = emptySet(),
     val connected: Set<String> = emptySet(),
     val chats: Map<String, List<ChatLine>> = emptyMap(),
-    val delivered: Set<String> = emptySet(),
     val notice: String? = null,
 )
 
 /** Everything here runs on the main thread; the net module moves I/O off it. */
 class PairlineViewModel(application: Application) : AndroidViewModel(application) {
     private val identities = IdentityStore(application)
-    private val peerTable = PeerTable(application)
+    private val store = PairlineStore.get(application)
     private val device = LocalDevice(
         PeerHello(displayName = cleanName(deviceName()), deviceModel = Build.MODEL, protocolVersion = 1u),
         ::loadIdentity,
@@ -98,7 +99,20 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
                 deviceId(identity.publicKey).toHex()
             }
             _state.update { it.copy(deviceId = id) }
-            refreshPeers()
+        }
+        attempt("Could not load the paired phones") {
+            store.peers().collect { found ->
+                val peers = found.map {
+                    PeerRow(it.publicKey.toHex(), it.displayName, deviceId(it.publicKey).toHex().take(8))
+                }
+                _state.update { it.copy(peers = peers) }
+            }
+        }
+        attempt("Could not load the messages") {
+            store.messages(SHOWN_MESSAGES).collect { found ->
+                val chats = found.groupBy({ it.peerKey.toHex() }) { ChatLine(it.id, it.body, it.outgoing, it.delivered) }
+                _state.update { it.copy(chats = chats) }
+            }
         }
     }
 
@@ -111,7 +125,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
             try {
                 withServer(DEFAULT_PORT) { server ->
                     _state.update { it.copy(port = server.localPort) }
-                    SessionListener(device, peerTable).run(server, ::attach)
+                    SessionListener(device, store).run(server, ::attach)
                 }
             } finally {
                 _state.update { it.copy(port = null) }
@@ -197,21 +211,8 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private suspend fun save(peer: NewPeer) {
-        withContext(Dispatchers.IO) {
-            guardKeystore { peerTable.save(peer.peerStatic, peer.pairSecret, cleanName(peer.displayName)) }
-        }
-        refreshPeers()
-    }
-
-    private suspend fun refreshPeers() {
-        val peers = withContext(Dispatchers.IO) {
-            guardKeystore { peerTable.list() }.map {
-                PeerRow(it.publicKey.toHex(), it.displayName, deviceId(it.publicKey).toHex().take(8))
-            }
-        }
-        _state.update { it.copy(peers = peers) }
-    }
+    private suspend fun save(peer: NewPeer) =
+        store.savePeer(peer.peerStatic, peer.pairSecret, cleanName(peer.displayName))
 
     // ---------- sessions ----------
 
@@ -223,8 +224,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
             try {
                 val endpoint = parseEndpoint(address)
                 val publicKey = peer.key.hexToBytes()
-                val secret = withContext(Dispatchers.IO) { peerTable.pairSecret(publicKey) }
-                    ?: throw IOException("this phone is no longer paired")
+                val secret = store.findPairSecret(publicKey) ?: throw IOException("this phone is no longer paired")
                 try {
                     attach(PeerConnection.open(endpoint, device, publicKey, secret))
                 } finally {
@@ -240,11 +240,32 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
         connections[peer.key]?.close()
     }
 
-    fun send(peer: PeerRow, body: String) {
-        val connection = connections[peer.key] ?: return
-        attempt("Could not send") {
-            val id = connection.sendText(body).toHex()
-            addLine(peer.key, ChatLine(id, body, mine = true))
+    /** Queue a text. It goes out now if the peer is connected, or else once it is. False if it is too long. */
+    fun send(peer: PeerRow, body: String): Boolean {
+        if (body.encodeToByteArray().size > PeerConnection.MAX_TEXT_BYTES) {
+            notify("That message is too long to send")
+            return false
+        }
+        attempt("Could not save the message") {
+            val now = System.currentTimeMillis()
+            store.queue(peer.key.hexToBytes(), newMessageId(now), body, now)
+        }
+        return true
+    }
+
+    /**
+     * Send everything the peer hasn't acknowledged, then each new text as it is
+     * queued. Each goes out once per connection; one whose acknowledgement got
+     * lost goes again on the next, and the other phone ignores the repeat.
+     */
+    private suspend fun sendOutbox(connection: PeerConnection) {
+        var last = 0L
+        store.outbox(connection.peerStatic).collect { waiting ->
+            for (text in waiting) {
+                if (text.id <= last) continue
+                connection.sendText(text.messageId, text.body, text.sentAtMs)
+                last = text.id
+            }
         }
     }
 
@@ -258,12 +279,14 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
         _state.update { it.copy(connected = it.connected + key) }
         viewModelScope.launch {
             try {
-                connection.run { event ->
-                    when (event) {
-                        is PeerEvent.TextReceived ->
-                            addLine(key, ChatLine(event.messageId.toHex(), event.body, mine = false))
-                        is PeerEvent.Delivered -> _state.update { state ->
-                            state.copy(delivered = state.delivered + event.messageIds.map { it.toHex() })
+                coroutineScope {
+                    launch { sendOutbox(connection) }
+                    connection.run { event ->
+                        // A text is acknowledged once this returns, so store it first.
+                        when (event) {
+                            is PeerEvent.TextReceived ->
+                                store.addReceived(connection.peerStatic, event.messageId, event.body, event.sentAtMs)
+                            is PeerEvent.Delivered -> store.markDelivered(connection.peerStatic, event.messageIds)
                         }
                     }
                 }
@@ -277,13 +300,6 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
-    }
-
-    private fun addLine(key: String, line: ChatLine) = _state.update { state ->
-        val lines = state.chats[key].orEmpty()
-        // A repeated message ID is a resend, not a new message.
-        if (lines.any { it.id == line.id && it.mine == line.mine }) return@update state
-        state.copy(chats = state.chats + (key to lines + line))
     }
 
     // ---------- helpers ----------
@@ -342,6 +358,9 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     companion object {
         /** Preferred session port, so a typed address keeps working. */
         const val DEFAULT_PORT = 47470
+
+        /** Texts to show, across all chats, until there is a proper chat screen. */
+        private const val SHOWN_MESSAGES = 500
 
         private const val INVITE_SCHEME = "pairline://pair?"
     }
