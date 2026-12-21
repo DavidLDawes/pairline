@@ -34,9 +34,10 @@ jobs:
 
       # The NDK version is pinned in android/gradle/libs.versions.toml; the
       # build points cargo-ndk at it, installing it if the runner lacks it.
-      - name: Build both flavours
+      # The net tests run on the host, over real sockets and the real core.
+      - name: Test and build both flavours
         working-directory: android
-        run: ./gradlew --no-daemon assemblePlayDebug assembleFossDebug
+        run: ./gradlew --no-daemon :net:testDebugUnitTest assemblePlayDebug assembleFossDebug
 
       - uses: actions/upload-artifact@v7
         with:

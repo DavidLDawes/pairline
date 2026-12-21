@@ -102,7 +102,8 @@ paired-peer table, and only then sets the PSK. Unknown keys get no reply.
 
 Message 1 can be replayed. A responder treats the peer as connected only
 after the first valid transport message, and does not drop an existing
-session for that peer before then.
+session for that peer before then. So the initiator sends a `Ping` as soon as
+it has read message 2.
 
 Discovery (DNS-SD service `_pairline._tcp`, rotating TXT tags) is specified
 in the design document and not yet implemented here.
@@ -111,6 +112,11 @@ in the design document and not yet implemented here.
 
 Each transport message decrypts to exactly one protobuf `Envelope`
 (`proto/envelope.proto`), at most 65,519 bytes encoded.
+
+**Keep-alive:** each side sends a `Ping` every 30 seconds and answers each
+`Ping` with a `Pong` carrying the same nonce. After three pings in a row with
+nothing received, it closes the connection. A phone that is killed or loses its
+network may never close its end.
 
 **Rekeying:** after 2^20 messages or 2^30 plaintext bytes in one direction,
 the sender sends `Envelope { rekey: {} }` and then rotates its outgoing key

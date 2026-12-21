@@ -325,9 +325,9 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 **Build order (phase 1)**
 
 1. Rust core: Noise wrapper, framing, protobuf, state machine; tests and fuzzing on a laptop. *(Done; pairing moved to v2 with a host-chosen pair secret. Official Noise test vectors and an interop test still to add.)*
-2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; app skeleton builds in CI but has not run on a device.)*
+2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; done: two emulators pair by text invite, connect by typed IP and chat.)*
 3. Keystore wrapping, SQLCipher, peer table. *(Keystore wrapping done.)*
-4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Core protocol done; screens not started.)*
+4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Pairing works with the invite as text, prompt and check code included; QR display and scanning still to do.)*
 5. NSD discovery with rotating tags; `IKpsk2` reconnects.
 6. Messaging UI, outbox and acks.
 7. File transfer with resume.

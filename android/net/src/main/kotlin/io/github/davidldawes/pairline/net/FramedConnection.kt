@@ -7,15 +7,18 @@ import java.io.Closeable
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 /**
  * A TCP connection carrying length-prefixed frames (see docs/protocol.md).
  *
  * Bytes are framed and reassembled by the Rust core; this class only moves
  * them. One coroutine should own [receive]; [send] is safe from any one other
- * coroutine at a time.
+ * coroutine at a time. Cancelling either one closes the connection, because
+ * that is the only way to interrupt blocking socket I/O.
  */
 class FramedConnection(private val socket: Socket) : Closeable {
     private val input = socket.getInputStream()
@@ -23,36 +26,62 @@ class FramedConnection(private val socket: Socket) : Closeable {
     private val decoder = FrameDecoder()
     private val buffer = ByteArray(16 * 1024)
 
-    suspend fun send(payload: ByteArray) = withContext(Dispatchers.IO) {
-        output.write(encodeFrame(payload))
-        output.flush()
+    suspend fun send(payload: ByteArray) {
+        blockingIo(socket) {
+            output.write(encodeFrame(payload))
+            output.flush()
+        }
     }
 
     /** Next frame payload; throws [IOException] when the peer closes. */
-    suspend fun receive(): ByteArray = withContext(Dispatchers.IO) {
-        while (true) {
-            decoder.nextFrame()?.let { return@withContext it }
+    suspend fun receive(): ByteArray = blockingIo(socket) {
+        var frame = decoder.nextFrame()
+        while (frame == null) {
             val n = input.read(buffer)
             if (n < 0) throw IOException("connection closed")
             decoder.push(buffer.copyOf(n))
+            frame = decoder.nextFrame()
         }
-        @Suppress("UNREACHABLE_CODE")
-        error("unreachable")
+        frame
     }
 
+    /** Safe to call from any thread, any number of times. */
     override fun close() {
-        decoder.close()
+        // The decoder is left to its cleaner: a reader may still be using it.
         socket.close()
     }
 
     companion object {
-        /** Connect to a peer, e.g. an address from a scanned invite. */
-        suspend fun connect(host: String, port: Int, timeoutMs: Int = 5_000): FramedConnection =
-            withContext(Dispatchers.IO) {
-                val socket = Socket()
-                socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(host, port), timeoutMs)
-                FramedConnection(socket)
+        /** Connect to a peer, e.g. an address from an invite. */
+        suspend fun connect(endpoint: Endpoint, timeoutMs: Int = 5_000): FramedConnection {
+            val socket = Socket()
+            try {
+                blockingIo(socket) {
+                    socket.tcpNoDelay = true
+                    socket.connect(InetSocketAddress(endpoint.host, endpoint.port), timeoutMs)
+                }
+                return FramedConnection(socket)
+            } catch (e: IOException) {
+                socket.close()
+                throw e
             }
+        }
     }
+}
+
+/**
+ * Run blocking socket I/O off the caller's thread. If the caller is cancelled,
+ * [resource] is closed, which makes [block] fail instead of blocking on.
+ */
+internal suspend fun <T> blockingIo(resource: Closeable, block: () -> T): T = coroutineScope {
+    // Failures come back as values: once cancelled, the error that closing
+    // causes must not replace the cancellation.
+    val work = async(Dispatchers.IO) { runCatching(block) }
+    val result = try {
+        work.await()
+    } catch (e: CancellationException) {
+        resource.close()
+        throw e
+    }
+    result.getOrThrow()
 }

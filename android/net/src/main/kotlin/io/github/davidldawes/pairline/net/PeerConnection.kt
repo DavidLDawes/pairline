@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MPL-2.0
+package io.github.davidldawes.pairline.net
+
+import io.github.davidldawes.pairline.core.Incoming
+import io.github.davidldawes.pairline.core.PeerHello
+import io.github.davidldawes.pairline.core.SecureSession
+import io.github.davidldawes.pairline.core.acceptSession
+import io.github.davidldawes.pairline.core.CoreException
+import io.github.davidldawes.pairline.core.PeerStore
+import io.github.davidldawes.pairline.core.SessionInitiator
+import java.io.Closeable
+import java.io.IOException
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** How long either side may take over a whole handshake. */
+internal const val HANDSHAKE_TIMEOUT_MS = 10_000L
+
+/** Ping this often, and give up after this many pings with nothing heard. */
+private const val KEEP_ALIVE_MS = 30_000L
+private const val KEEP_ALIVE_MISSES = 3
+
+/** What a live connection reports. IDs are the 16-byte message IDs. */
+sealed interface PeerEvent {
+    class TextReceived(val messageId: ByteArray, val body: String, val sentAtMs: Long) : PeerEvent
+    class Delivered(val messageIds: List<ByteArray>) : PeerEvent
+}
+
+/**
+ * A live, authenticated session with a paired peer. Both [open] and [accept]
+ * return only once the peer has proved it is really there, so holding one of
+ * these means "connected" (see the replay rule in docs/protocol.md).
+ */
+class PeerConnection private constructor(
+    private val connection: FramedConnection,
+    private val session: SecureSession,
+    private var first: Incoming?,
+) : Closeable {
+    val peerStatic: ByteArray = session.peerStatic()
+    val peerHello: PeerHello = session.peerHello()
+
+    // Noise numbers its messages, so sealing and writing must happen together.
+    private val sending = Mutex()
+
+    // Pings sent since the peer was last heard from.
+    private val unanswered = AtomicInteger()
+
+    /**
+     * Read messages until the connection ends, which is always by exception:
+     * [IOException] when it closes or the peer goes silent, [CoreException] on
+     * a bad message. Call it once. A text is acknowledged only after [onEvent]
+     * returns.
+     */
+    suspend fun run(keepAliveMs: Long = KEEP_ALIVE_MS, onEvent: suspend (PeerEvent) -> Unit): Nothing =
+        coroutineScope {
+            launch { keepAlive(keepAliveMs) }
+            first?.let { handle(it, onEvent) }
+            first = null
+            while (true) {
+                val message = openMessage(session, connection.receive())
+                unanswered.set(0)
+                handle(message, onEvent)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("unreachable")
+        }
+
+    /**
+     * A phone that dies or leaves the network may never close its connection,
+     * so silence is the only sign. Failing here ends [run].
+     */
+    private suspend fun keepAlive(intervalMs: Long) {
+        while (true) {
+            delay(intervalMs)
+            if (unanswered.getAndIncrement() >= KEEP_ALIVE_MISSES) throw IOException("the other phone went silent")
+            send { it.sealPing(0u) }
+        }
+    }
+
+    /** Send a text; returns its message ID, which a later [PeerEvent.Delivered] names. */
+    suspend fun sendText(body: String, sentAtMs: Long = System.currentTimeMillis()): ByteArray {
+        val id = uuidV7(sentAtMs)
+        send { it.sealText(id, body, sentAtMs) }
+        return id
+    }
+
+    private suspend fun handle(message: Incoming, onEvent: suspend (PeerEvent) -> Unit) {
+        when (message) {
+            is Incoming.Text -> {
+                onEvent(PeerEvent.TextReceived(message.messageId, message.body, message.sentAtMs))
+                send { it.sealAck(listOf(message.messageId)) }
+            }
+            is Incoming.Ack -> onEvent(PeerEvent.Delivered(message.messageIds))
+            is Incoming.Ping -> send { it.sealPong(message.nonce) }
+            is Incoming.Close -> throw IOException("closed by the other phone")
+            is Incoming.Pong, Incoming.Rekey, Incoming.Other -> Unit
+        }
+    }
+
+    private suspend fun send(seal: (SecureSession) -> ByteArray) = sending.withLock {
+        if (session.shouldRekey()) connection.send(session.sealRekey())
+        connection.send(withContext(Dispatchers.Default) { seal(session) })
+    }
+
+    override fun close() = connection.close()
+
+    companion object {
+        /** Connect to a paired peer at a known address. */
+        suspend fun open(
+            endpoint: Endpoint,
+            device: LocalDevice,
+            peerStatic: ByteArray,
+            pairSecret: ByteArray,
+        ): PeerConnection {
+            val connection = FramedConnection.connect(endpoint)
+            return handshake(connection) {
+                device.withIdentity { SessionInitiator(it, peerStatic, pairSecret, device.hello) }.use { initiator ->
+                    connection.send(initiator.firstMessage())
+                    val session = initiator.readReply(connection.receive())
+                    // The responder treats us as connected only once a
+                    // transport message arrives, so send one straight away.
+                    connection.send(session.sealPing(0u))
+                    PeerConnection(connection, session, first = null)
+                }
+            }
+        }
+
+        /**
+         * Answer an incoming connection. Message 1 can be a replay, so this
+         * waits for the first valid transport message before returning.
+         */
+        internal suspend fun accept(
+            connection: FramedConnection,
+            device: LocalDevice,
+            peers: PeerStore,
+        ): PeerConnection = handshake(connection) {
+            val hello = connection.receive()
+            val accepted = device.withIdentity { acceptSession(it, hello, device.hello, peers) }
+            connection.send(accepted.reply)
+            val first = openMessage(accepted.session, connection.receive())
+            PeerConnection(connection, accepted.session, first)
+        }
+
+        private suspend fun openMessage(session: SecureSession, ciphertext: ByteArray): Incoming =
+            withContext(Dispatchers.Default) { session.open(ciphertext) }
+    }
+}
+
+/** Run a handshake step under the deadline; any failure closes the connection. */
+internal suspend fun <T : Any> handshake(
+    connection: FramedConnection,
+    timeoutMs: Long = HANDSHAKE_TIMEOUT_MS,
+    block: suspend () -> T,
+): T {
+    var done = false
+    try {
+        val result = withTimeoutOrNull(timeoutMs) { block() } ?: throw IOException("the other phone did not answer")
+        done = true
+        return result
+    } finally {
+        if (!done) connection.close()
+    }
+}
+
+private val random = SecureRandom()
+
+/** A UUIDv7 (RFC 9562): 48-bit millisecond timestamp, then random bits. */
+internal fun uuidV7(nowMs: Long): ByteArray {
+    val id = ByteArray(16).also(random::nextBytes)
+    for (i in 0 until 6) id[i] = (nowMs ushr (40 - 8 * i)).toByte()
+    id[6] = ((id[6].toInt() and 0x0f) or 0x70).toByte()
+    id[8] = ((id[8].toInt() and 0x3f) or 0x80).toByte()
+    return id
+}
