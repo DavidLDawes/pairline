@@ -58,24 +58,27 @@ Done:
 - CI is active: both workflows pass, and `assemblePlayDebug assembleFossDebug` builds in CI (cargo-ndk 4.1, NDK pinned as `ndk` in `libs.versions.toml`). A one-off failure resolving the Kotlin Compose plugin was fixed by re-running the job.
 - Design review applied to `docs/design.md`: per-direction discovery tags (include the sender's device ID), adjacent-window acceptance, instance-name rotation, one-way-discovery fallback, and replay handling for session message 1 (also in `docs/protocol.md`).
 
+- Local Windows build: all core checks pass and both debug APKs build (Rust 1.100.1, cargo-ndk 4.1.2, JDK 25).
+- First run: the play debug APK starts on an API 37.1 x86_64 emulator with 16 KB pages, shows a device ID, and shows the same ID after a restart (so the Rust core loads through JNA and Keystore wrap/unwrap works). The 64-bit native libraries are stripped and 16 KB aligned.
+
 Not yet verified:
-- The app has never been installed or run on a device or emulator.
-- No local Android build yet. AndroidX versions (`activityCompose`, `coreKtx`, `lifecycle`) were chosen conservatively; bump to current.
+- The app has not run on a physical phone, and the foss APK has been built but not run.
+- AndroidX versions (`activityCompose`, `coreKtx`, `lifecycle`) were chosen conservatively; bump to current.
 
 Local setup notes (Windows):
 - The MSVC Rust toolchain needs Visual Studio Build Tools with the C++ workload **and a Windows SDK**. Without the SDK, rustc can't locate MSVC's `link.exe` and falls back to Git's `/usr/bin/link`, failing with `link: extra operand`.
-- On the machine where this was last attempted (2026-12-20), rustup is installed per user but the Windows SDK, cargo-ndk and the Android SDK are not. Work moved to a machine with working tools.
+- Install the pinned NDK before the first Android build: `sdkmanager --install "ndk;30.0.16248370"` (the `ndk` version in `libs.versions.toml`). Without it, `:core-bindings:cargoNdkBuild` failed with `NDK is not installed`; Gradle did not download it.
+- When a script captures `gradlew` output, send it to a file. The Gradle daemon can hold a pipe open, so the caller hangs after the build ends.
 
 ## Next steps
 
-1. Set up a local toolchain (Rust + Windows SDK on Windows, cargo-ndk, Android SDK with `platforms;android-37`, `emulator`, `system-images;android-37;google_apis;x86_64` and the pinned NDK), then run the debug APK on an emulator.
-2. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
+1. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
    - bare app connecting two emulators by typed IP using `FramedConnection` + `SessionInitiator`/`accept_session`;
    - SQLCipher database + peer table (Room + `net.zetetic:sqlcipher-android`), passphrase wrapped by `KeyWrapper`;
    - QR pairing screens end to end (host: ServerSocket + `PairingHost`, ZXing QR; joiner: CameraX scanner + `PairingJoiner`), Accept prompt with check code, `ACCESS_LOCAL_NETWORK` request on API 37+;
    - NSD discovery with rotating per-direction TXT tags (`_pairline._tcp`), reconnects; count a peer as connected only after its first valid transport message (replay rule);
    - messaging UI, outbox and acks; file transfer with resume; SPAKE2 code fallback; hotspot fallback; foreground service.
-3. Add official Noise test vectors and an interop test against a second Noise implementation.
+2. Add official Noise test vectors and an interop test against a second Noise implementation.
 
 ## Open questions (owner: David)
 

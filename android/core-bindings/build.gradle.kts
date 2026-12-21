@@ -7,7 +7,8 @@
 //
 // Needs: Rust, `cargo install cargo-ndk` and the Android Rust targets. The
 // NDK is the one pinned as `ndk` in libs.versions.toml; AGP finds it in the
-// Android SDK (installing it if missing) and cargo-ndk is pointed at it.
+// Android SDK and cargo-ndk is pointed at it. Install that version first: if it
+// is missing, cargoNdkBuild can fail with "NDK is not installed".
 
 import org.gradle.internal.os.OperatingSystem
 

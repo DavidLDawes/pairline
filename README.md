@@ -47,14 +47,16 @@ Android Rust targets):
 
 ```sh
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+sdkmanager --install "ndk;30.0.16248370"
 cd android
 ./gradlew assemblePlayDebug assembleFossDebug
 ```
 
 The `core-bindings` module builds the Rust core for each ABI with `cargo-ndk`
 and generates the Kotlin bindings with UniFFI as part of the Gradle build. The
-NDK version is pinned as `ndk` in `android/gradle/libs.versions.toml`; Gradle
-installs it if missing and points `cargo-ndk` at it.
+NDK version is pinned as `ndk` in `android/gradle/libs.versions.toml`. Install
+that version first, because Gradle may not download it for you; the build then
+points `cargo-ndk` at it.
 
 **On Windows**, the Rust toolchain needs Visual Studio Build Tools with the
 C++ workload and a Windows SDK. Run cargo from PowerShell or cmd: Git Bash's
