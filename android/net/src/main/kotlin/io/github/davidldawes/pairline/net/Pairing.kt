@@ -74,22 +74,19 @@ private suspend fun awaitJoiner(server: ServerSocket, host: PairingHost): Pair<F
 }
 
 /**
- * Join a pairing from an invite. [address] overrides the invite's own
- * addresses, for networks where the host can't know how it is reached.
+ * Join a pairing from an invite, trying each of its addresses in turn.
  *
  * [onCandidate] gets the host's name and check code to show while the host's
  * user decides. Returns whether they accepted.
  */
 suspend fun joinPairing(
     inviteUri: String,
-    address: Endpoint?,
     device: LocalDevice,
     onCandidate: (PairingCandidate) -> Unit,
     save: suspend (NewPeer) -> Unit,
 ): Boolean {
     val invite = parseInvite(inviteUri)
-    val endpoints = address?.let(::listOf)
-        ?: invite.addrs.filter(Endpoint::isIpLiteral).map { Endpoint(it, invite.port.toInt()) }
+    val endpoints = invite.addrs.filter(Endpoint::isIpLiteral).map { Endpoint(it, invite.port.toInt()) }
     return connectToAny(endpoints).use { connection ->
         device.withIdentity { PairingJoiner(it, inviteUri, device.hello) }.use { joiner ->
             val candidate = handshake(connection) {

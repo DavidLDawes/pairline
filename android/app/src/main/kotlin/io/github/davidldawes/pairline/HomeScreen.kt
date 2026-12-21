@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 package io.github.davidldawes.pairline
 
-import android.content.ClipData
-import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -23,6 +24,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -30,13 +32,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import io.github.davidldawes.pairline.net.Endpoint
 
-/** Bare phase 1 screen: pair by text invite, connect by typed address, chat. */
+/** Bare phase 1 screen: pair by QR code, connect by typed address, chat. */
 @Composable
 fun HomeScreen(
     state: UiState,
     model: PairlineViewModel,
     lanAllowed: Boolean,
     onAllowLan: () -> Unit,
+    onScan: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -47,6 +50,12 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Pairline", style = MaterialTheme.typography.headlineMedium)
+        if (state.pairing is PairingState.Scanning || state.pairing is PairingState.Inviting) {
+            // Only this, so the camera or code fits on a small screen.
+            BackHandler(onBack = model::cancelPairing)
+            PairingSection(state.pairing, model, onScan)
+            return@Column
+        }
         Text("Device ID\n" + (state.deviceId?.chunked(4)?.joinToString(" ") ?: "Loading…"))
         state.notice?.let { notice ->
             Section {
@@ -66,38 +75,45 @@ fun HomeScreen(
         } else if (state.port != null) {
             Text("Listening on\n" + state.lanAddresses.joinToString("\n") { Endpoint(it, state.port).toString() })
         }
-        PairingSection(state.pairing, model)
+        PairingSection(state.pairing, model, onScan)
         state.peers.forEach { peer -> PeerSection(peer, state, model) }
     }
 }
 
 @Composable
-private fun PairingSection(pairing: PairingState, model: PairlineViewModel) = Section("Pair a phone") {
+private fun PairingSection(
+    pairing: PairingState,
+    model: PairlineViewModel,
+    onScan: () -> Unit,
+) = Section("Pair a phone") {
     when (pairing) {
         PairingState.Idle -> {
-            var invite by rememberSaveable { mutableStateOf("") }
-            var address by rememberSaveable { mutableStateOf("") }
-            Button(onClick = model::host) { Text("Create invite") }
-            Text("Or join with the other phone's invite:")
-            Field(invite, { invite = it }, "Invite")
-            Field(address, { address = it }, "Address, if different (ip:port)")
-            Button(onClick = { model.join(invite, address) }, enabled = invite.isNotBlank()) { Text("Join") }
+            val packages = LocalContext.current.packageManager
+            val hasCamera = remember { packages.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
+            Text("Put the two phones side by side. Show the code on one and scan it with the other.")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = model::host) { Text("Show code") }
+                if (hasCamera) Button(onClick = onScan) { Text("Scan code") }
+            }
+            if (!hasCamera) Text("This phone has no camera, so it can only show a code.")
+        }
+        is PairingState.Scanning -> {
+            Text(pairing.hint ?: "Point the camera at the code on the other phone.")
+            QrScanner(
+                onScanned = model::onScanned,
+                onUnavailable = model::onCameraUnavailable,
+                modifier = Modifier.fillMaxWidth().aspectRatio(1f),
+            )
+            CancelButton(model)
         }
         PairingState.Busy -> {
             Text("Connecting…")
             CancelButton(model)
         }
         is PairingState.Inviting -> {
-            val context = LocalContext.current
-            Text("Enter this on the other phone within 2 minutes. Anyone who sees it could try to pair.")
-            Text(pairing.uri, style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = {
-                    context.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText("Pairline invite", pairing.uri))
-                }) { Text("Copy") }
-                CancelButton(model)
-            }
+            Text("Scan this with the other phone within 2 minutes. Don't let anyone else photograph it.")
+            QrImage(pairing.uri, "Pairing code", Modifier.fillMaxWidth())
+            CancelButton(model)
         }
         is PairingState.Deciding -> {
             Text("Pair with ${pairing.name}?")

@@ -75,7 +75,7 @@ class LoopbackTest {
                 accept
             }, ann::save)
         }
-        val joined = joinPairing(invite.await(), null, bob.device, {
+        val joined = joinPairing(invite.await(), bob.device, {
             assertEquals("Ann", it.hello.displayName)
             joinCode.complete(it.checkCode)
         }, bob::save)
@@ -139,7 +139,7 @@ class LoopbackTest {
         }
         invite.await()
         withContextIo { Socket("127.0.0.1", server.localPort).close() }
-        assertTrue(joinPairing(invite.await(), server.endpoint(), bob.device, {}, bob::save))
+        assertTrue(joinPairing(invite.await(), bob.device, {}, bob::save))
         assertTrue(hosting.await())
     }
 
