@@ -22,8 +22,8 @@ android {
         }
     }
 
-    // play: Google Play build (ML Kit QR scanning, FCM push in phase 4).
-    // foss: F-Droid build (ZXing, UnifiedPush only, no Google libraries).
+    // play: Google Play build (FCM push in phase 4).
+    // foss: F-Droid build (UnifiedPush only, no Google services).
     flavorDimensions += "distribution"
     productFlavors {
         create("play") {
@@ -60,6 +60,9 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.view)
+    implementation(libs.zxing.core)
     implementation(libs.kotlinx.coroutines.android)
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

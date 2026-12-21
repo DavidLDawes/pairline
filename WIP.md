@@ -5,15 +5,9 @@ status; this file tracks only what is left from that session. Steps are in the
 recommended order. PR #5 is merged, and the local build and the app's first run
 are checked (results are in `CLAUDE.md`).
 
-## 1. Next features
+## 1. Next feature: SQLCipher database and peer table
 
-**First, QR pairing.** Show the invite as a QR code, scan it with the camera, and
-remove the text invite. An invite sent through another app is the main way its
-secret can leak (see `docs/post-quantum.md`).
-
-**Then the SQLCipher database and peer table.**
-
-Two emulators now pair by text invite, connect by typed IP and chat (see
+Two emulators now pair by QR code, connect by typed IP and chat (see
 `CLAUDE.md`). Next in the phase 1 build order:
 
 - Move the peer table and messages into Room on SQLCipher, with the passphrase
@@ -31,8 +25,11 @@ Two emulators now pair by text invite, connect by typed IP and chat (see
   `Reference.reachabilityFence` (API 28) and `KeyWrapper` catches
   `StrongBoxUnavailableException` (API 28), but minSdk is 26. Run the app on an
   API 26 emulator to see whether it really breaks there, then fix or baseline
-  them and add lint to CI.
+  them and add those modules' lint to CI. The `app` module already passes and is
+  checked there.
 - Run the new `session_payloads` fuzz target; it has only been compiled so far.
+- Scan a pairing code between two real phones, over real Wi-Fi, in good and bad
+  light. Only the emulator's simulated camera has been tried.
 - Check hybrid handshake speed and app size on a real phone.
 - Add the official Noise test vectors, and an interop test against a second
   Noise implementation (for example Go `flynn/noise`).

@@ -13,8 +13,8 @@ records why, and what is still open.
    weaker than it was.
 3. **Existing pairings keep working.** Both phones need the new version, but
    nobody has to pair again. Checked between two emulators.
-4. **The 6-digit code fallback is dropped**, and the QR code must replace the
-   text invite before real use.
+4. **The 6-digit code fallback is dropped**, and a QR code has replaced
+   the text invite.
 5. **The official Noise ML-KEM patterns come later**, once their specification
    is final and `snow` supports them.
 
@@ -191,9 +191,8 @@ and Python's BLAKE2s; the test vector is in `protocol.md`.
 ## Still to do
 
 1. Check speed, app size and pairing on a real phone.
-2. Build QR scanning next, and remove the text invite.
-3. Review option B when `snow` 0.11 is released.
-4. Decide how to protect calls and mailbox messages before building them.
+2. Review option B when `snow` 0.11 is released.
+3. Decide how to protect calls and mailbox messages before building them.
 
 [symbolic]: https://symbolic.software/blog/2026-12-02-post-quantum-transition/
 [bsi]: https://www.bsi.bund.de/DE/Service-Navi/Presse/Alle-Meldungen-News/Meldungen/2026/KI-Modelle_Kryptografie_261215.html

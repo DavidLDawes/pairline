@@ -10,8 +10,8 @@ Internet connections, calls and optional offline delivery come in later phases.
 
 > **Status:** early development (phase 1). The Rust protocol core (QR pairing,
 > sessions, rekeying) works and is tested, and CI builds both Android flavours.
-> The Android app can pair two phones with a text invite, connect them by typed
-> IP address and exchange texts, tested between two emulators. QR scanning and
+> The Android app can pair two phones by QR code, connect them by typed IP
+> address and exchange texts, tested between two emulators. Encrypted storage and
 > automatic discovery come next. Not ready for real use, and not yet
 > security-reviewed.
 
@@ -54,6 +54,7 @@ sdkmanager --install "ndk;30.0.16248370"
 cd android
 ./gradlew assemblePlayDebug assembleFossDebug
 ./gradlew :net:testDebugUnitTest      # networking tests, on the host
+./gradlew :app:testPlayDebugUnitTest  # QR code tests
 ```
 
 The `core-bindings` module builds the Rust core for each ABI with `cargo-ndk`

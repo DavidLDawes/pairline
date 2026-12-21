@@ -23,20 +23,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 
-/** Phase 1: pair two phones by text invite and connect them by typed address. */
+/** Phase 1: pair two phones by QR code and connect them by typed address. */
 class MainActivity : ComponentActivity() {
     private val model: PairlineViewModel by viewModels()
     private var lanAllowed by mutableStateOf(false)
 
     private val askForLan = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            onLanAllowed()
-        } else if (!shouldShowRequestPermissionRationale(LAN_PERMISSION)) {
-            // Android won't show the prompt again, so Settings is the only way.
-            startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
-            )
-        }
+        if (granted) onLanAllowed() else onRefused(LAN_PERMISSION)
+    }
+
+    private val askForCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) model.scan() else onRefused(Manifest.permission.CAMERA)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,7 +45,11 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val state by model.state.collectAsState()
-                    HomeScreen(state, model, lanAllowed, onAllowLan = { askForLan.launch(LAN_PERMISSION) })
+                    HomeScreen(
+                        state, model, lanAllowed,
+                        onAllowLan = { askForLan.launch(LAN_PERMISSION) },
+                        onScan = ::startScan,
+                    )
                 }
             }
         }
@@ -68,6 +69,22 @@ class MainActivity : ComponentActivity() {
     private fun onLanAllowed() {
         lanAllowed = true
         model.startListening()
+    }
+
+    private fun startScan() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            model.scan()
+        } else {
+            askForCamera.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    /** Once Android won't show the prompt again, Settings is the only way. */
+    private fun onRefused(permission: String) {
+        if (shouldShowRequestPermissionRationale(permission)) return
+        startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+        )
     }
 
     /** Android 17 (API 37) added a runtime permission for LAN traffic. */

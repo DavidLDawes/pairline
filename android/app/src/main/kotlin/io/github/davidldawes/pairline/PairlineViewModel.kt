@@ -43,7 +43,10 @@ sealed interface PairingState {
     data object Idle : PairingState
     data object Busy : PairingState
 
-    /** Host: showing [uri] until someone joins. */
+    /** Joiner: camera on. [hint] replaces the usual instructions. */
+    data class Scanning(val hint: String? = null) : PairingState
+
+    /** Host: showing [uri] as a QR code until someone joins. */
     data class Inviting(val uri: String) : PairingState
 
     /** Host: the user must accept or decline. */
@@ -72,7 +75,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     private val identities = IdentityStore(application)
     private val peerTable = PeerTable(application)
     private val device = LocalDevice(
-        PeerHello(displayName = deviceName(), deviceModel = Build.MODEL, protocolVersion = 1u),
+        PeerHello(displayName = cleanName(deviceName()), deviceModel = Build.MODEL, protocolVersion = 1u),
         ::loadIdentity,
     )
 
@@ -140,11 +143,30 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    /** [address] is optional: `ip:port` to use instead of the invite's own. */
-    fun join(invite: String, address: String) = pair {
-        val endpoint = address.takeIf { it.isNotBlank() }?.let(::parseEndpoint)
+    /** Turn the camera on. Call once the camera permission is granted. */
+    fun scan() {
+        if (pairing?.isActive != true) setPairing(PairingState.Scanning())
+    }
+
+    /** The camera keeps reporting a code while it is in view; only the first counts. */
+    fun onScanned(text: String) {
+        if (state.value.pairing !is PairingState.Scanning) return
+        if (text.startsWith(INVITE_SCHEME)) {
+            join(text)
+        } else {
+            setPairing(PairingState.Scanning("That isn't a Pairline code. Scan the one on the other phone."))
+        }
+    }
+
+    fun onCameraUnavailable() {
+        if (state.value.pairing !is PairingState.Scanning) return
+        setPairing(PairingState.Idle)
+        notify("Could not start the camera")
+    }
+
+    private fun join(invite: String) = pair {
         joinPairing(
-            invite.trim(), endpoint, device,
+            invite, device,
             onCandidate = {
                 setPairing(PairingState.Waiting(cleanName(it.hello.displayName), it.checkCode))
             },
@@ -157,11 +179,13 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun cancelPairing() {
+        if (state.value.pairing is PairingState.Scanning) setPairing(PairingState.Idle)
         pairing?.cancel()
     }
 
     private fun pair(block: suspend () -> Boolean) {
         if (pairing?.isActive == true) return
+        dismissNotice()
         pairing = attempt("Pairing failed") {
             setPairing(PairingState.Busy)
             try {
@@ -193,6 +217,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
 
     fun connect(peer: PeerRow, address: String) {
         if (peer.key in state.value.connecting) return
+        dismissNotice()
         _state.update { it.copy(connecting = it.connecting + peer.key) }
         attempt("Could not connect") {
             try {
@@ -304,13 +329,21 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
         Settings.Global.getString(getApplication<Application>().contentResolver, Settings.Global.DEVICE_NAME)
             ?: Build.MODEL
 
-    /** The other phone picks its own name, so keep it short and printable. */
-    private fun cleanName(name: String): String =
-        name.filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }.trim().take(40).ifEmpty { "Unnamed phone" }
+    /**
+     * Keep a name short and printable: the other phone picks its own, and ours
+     * has to fit in a QR code that is easy to scan.
+     */
+    private fun cleanName(name: String): String = name
+        .filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }
+        .trim().take(40)
+        .let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+        .ifEmpty { "Unnamed phone" }
 
     companion object {
         /** Preferred session port, so a typed address keeps working. */
         const val DEFAULT_PORT = 47470
+
+        private const val INVITE_SCHEME = "pairline://pair?"
     }
 }
 

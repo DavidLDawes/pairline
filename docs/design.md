@@ -268,8 +268,9 @@ The app is licensed under MPL-2.0: anyone who distributes changes to its files m
 - **GPL reuse:** MPL-2.0 is GPL-compatible by default, so GPL projects can reuse the code.
 - **Servers:** MPL applies only when software is distributed, so a modified relay or mailbox run as a service needn't be published. If that matters for the mailbox Worker, license that component under AGPL-3.0 separately.
 - **Two build flavours:**
-  - **Play build:** ML Kit for QR scanning, FCM as the default push distributor.
-  - **FOSS build for F-Droid:** ZXing for QR scanning, UnifiedPush only, no Google libraries.
+  - **Play build:** FCM as the default push distributor.
+  - **FOSS build for F-Droid:** UnifiedPush only, no Google services.
+  - **Both** scan QR codes with ZXing: one scanner to test, and no closed-source Google library in a private messenger. Reconsider ML Kit for the Play build only if ZXing scans badly on real phones.
 - **Future iOS port:** MPL is believed to be App Store-compatible, whereas GPL-family licences are not (unverified).
 - **Housekeeping:** add an SPDX header to every source file; check dependency licences in CI with `cargo-deny` and a Gradle licence plugin; choose a DCO or CLA before accepting outside contributions (only a CLA allows relicensing later).
 
@@ -291,8 +292,8 @@ Pin exact versions at project start. The ones named here were current as of this
 | App | `NsdManager` | DNS-SD advertise and discover |
 | App | Room + `net.zetetic:sqlcipher-android` | Encrypted database |
 | App | Android Keystore (`javax.crypto` + `KeyGenParameterSpec`) | Wrapping keys |
-| App | CameraX + ML Kit barcode scanning (bundled model) | QR scan; swap in ZXing for a Play-services-free build |
-| App | ZXing `core` | QR generation |
+| App | CameraX | Camera preview and frames for scanning |
+| App | ZXing `core` | QR generation and reading |
 | Test | `cargo test`, `cargo-fuzz`, Noise test vectors | Core correctness, fuzzing the frame and handshake parsers |
 | Test | JUnit, Turbine, two emulators on one host network | App and end-to-end pairing tests |
 
@@ -320,9 +321,9 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 **Build order (phase 1)**
 
 1. Rust core: Noise wrapper, framing, protobuf, state machine; tests and fuzzing on a laptop. *(Done; pairing moved to v2 with a host-chosen pair secret. Official Noise test vectors and an interop test still to add.)*
-2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; done: two emulators pair by text invite, connect by typed IP and chat.)*
+2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; done: two emulators pair, connect by typed IP and chat.)*
 3. Keystore wrapping, SQLCipher, peer table. *(Keystore wrapping done.)*
-4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Pairing works with the invite as text, prompt and check code included; QR display and scanning still to do.)*
+4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Done and checked between two emulators with a simulated camera; not yet on real phones.)*
 5. NSD discovery with rotating tags; `IKpsk2` reconnects.
 6. Messaging UI, outbox and acks.
 7. File transfer with resume.
