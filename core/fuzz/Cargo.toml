@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 p2p-core = { path = "../crates/p2p-core" }
+snow = "0.10.0"
 
 [[bin]]
 name = "frame_decoder"
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "pairing_host"
 path = "fuzz_targets/pairing_host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_payloads"
+path = "fuzz_targets/session_payloads.rs"
 test = false
 doc = false
 bench = false

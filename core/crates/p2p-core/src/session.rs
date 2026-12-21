@@ -3,27 +3,31 @@
 //! Sessions between already-paired peers.
 //!
 //! Every connection runs `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` (the
-//! WireGuard pattern) with the pairing's `pair_secret` as PSK, then switches
-//! to an encrypted transport. Each session has fresh ephemeral keys, so it is
-//! forward secret.
+//! WireGuard pattern), then switches to an encrypted transport. The PSK mixes
+//! the pairing's `pair_secret` with a fresh ML-KEM-1024 secret (see
+//! `hybrid`). Each session has fresh ephemeral keys of both kinds, so it is
+//! forward secret, also against a later break of X25519.
 //!
 //! ```text
-//!   initiator -> responder : e, es, s, ss      (initiator Hello)
-//!   responder -> initiator : e, ee, se, psk    (responder Hello)
+//!   initiator -> responder : e, es, s, ss      (ML-KEM public key, initiator Hello)
+//!   responder -> initiator : ML-KEM ciphertext, then
+//!                            e, ee, se, psk    (responder Hello)
 //! ```
 //!
 //! The responder learns the initiator's static key from message 1, looks up
-//! its pair secret, and only then sets the PSK.
+//! its pair secret, and only then sets the PSK. The ciphertext travels in
+//! front of message 2, because the initiator needs it to read that message.
 
 use prost::Message;
 use zeroize::Zeroizing;
 
+use crate::hybrid::{self, EphemeralKem, Purpose};
 use crate::keys::{KEY_LEN, StaticKeypair};
 use crate::proto::{Envelope, Hello, envelope::Body};
 use crate::{Error, Result, SUITE};
 
 /// Noise prologue for sessions; bump on breaking changes.
-pub const SESSION_PROLOGUE: &[u8] = b"pairline-session-v1";
+pub const SESSION_PROLOGUE: &[u8] = b"pairline-session-v2";
 
 /// Noise authentication tag length.
 const TAG_LEN: usize = 16;
@@ -44,6 +48,8 @@ fn pattern() -> Result<snow::params::NoiseParams> {
 /// Connecting side of a session handshake.
 pub struct SessionInitiator {
     hs: snow::HandshakeState,
+    kem: EphemeralKem,
+    pair_secret: Zeroizing<[u8; 32]>,
 }
 
 impl SessionInitiator {
@@ -57,17 +63,22 @@ impl SessionInitiator {
         let mut hs = snow::Builder::new(pattern()?)
             .local_private_key(identity.private_bytes())?
             .remote_public_key(peer_static)?
-            .psk(2, pair_secret)?
             .prologue(SESSION_PROLOGUE)?
             .build_initiator()?;
+        let kem = EphemeralKem::generate()?;
+        let payload = [kem.public(), &hello.encode_to_vec()].concat();
         let mut out = vec![0u8; MAX_NOISE_MSG];
-        let n = hs.write_message(&hello.encode_to_vec(), &mut out)?;
+        let n = hs.write_message(&payload, &mut out)?;
         out.truncate(n);
-        Ok((Self { hs }, out))
+        let pair_secret = Zeroizing::new(*pair_secret);
+        Ok((Self { hs, kem, pair_secret }, out))
     }
 
     /// Handle the responder's reply; returns the live session and its Hello.
-    pub fn read_reply(mut self, msg2: &[u8]) -> Result<(Session, Hello)> {
+    pub fn read_reply(mut self, reply: &[u8]) -> Result<(Session, Hello)> {
+        let (ciphertext, msg2) = hybrid::split(reply, hybrid::CIPHERTEXT_LEN)?;
+        let psk = self.kem.finish(Purpose::Session, &self.pair_secret, ciphertext)?;
+        self.hs.set_psk(2, psk.as_ref())?;
         let mut buf = vec![0u8; MAX_NOISE_MSG];
         let n = self.hs.read_message(msg2, &mut buf)?;
         let peer_hello = Hello::decode(&buf[..n])?;
@@ -78,7 +89,7 @@ impl SessionInitiator {
 
 /// Accepted connection after a successful [`respond`].
 pub struct Accepted {
-    /// Message 2 to send back.
+    /// The reply to send back: ML-KEM ciphertext and message 2, in one frame.
     pub reply: Vec<u8>,
     pub session: Session,
     pub peer_hello: Hello,
@@ -102,13 +113,16 @@ pub fn respond(
     let mut buf = vec![0u8; MAX_NOISE_MSG];
     let n = hs.read_message(msg1, &mut buf)?;
     let peer_static = remote_static(&hs)?;
-    let psk = lookup(&peer_static).ok_or(Error::UnknownPeer)?;
+    let pair_secret = lookup(&peer_static).ok_or(Error::UnknownPeer)?;
+    let (kem_public, peer_hello) = hybrid::split(&buf[..n], hybrid::PUBLIC_KEY_LEN)?;
+    let peer_hello = Hello::decode(peer_hello)?;
+    let (mut reply, psk) = hybrid::respond(Purpose::Session, &pair_secret, kem_public)?;
     hs.set_psk(2, psk.as_ref())?;
-    let peer_hello = Hello::decode(&buf[..n])?;
 
-    let mut reply = vec![0u8; MAX_NOISE_MSG];
-    let m = hs.write_message(&hello.encode_to_vec(), &mut reply)?;
-    reply.truncate(m);
+    let start = reply.len();
+    reply.resize(MAX_NOISE_MSG, 0);
+    let m = hs.write_message(&hello.encode_to_vec(), &mut reply[start..])?;
+    reply.truncate(start + m);
     Ok(Accepted {
         reply,
         session: Session::new(hs.into_transport_mode()?, peer_static),
@@ -272,5 +286,115 @@ mod tests {
         let (init, m1) = SessionInitiator::start(&a, &b.public, &[1u8; 32], &hello("A")).unwrap();
         let acc = respond(&b, &m1, &hello("B"), |_| Some(Zeroizing::new([2u8; 32]))).unwrap();
         assert!(init.read_reply(&acc.reply).is_err());
+    }
+
+    const SECRET: [u8; 32] = [42; 32];
+
+    fn secret(_: &[u8; KEY_LEN]) -> Option<Zeroizing<[u8; 32]>> {
+        Some(Zeroizing::new(SECRET))
+    }
+
+    /// Message 1 from a genuine peer, with any prologue and payload.
+    fn message_1(a: &StaticKeypair, b: &StaticKeypair, prologue: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut hs = snow::Builder::new(pattern().unwrap())
+            .local_private_key(a.private_bytes())
+            .unwrap()
+            .remote_public_key(&b.public)
+            .unwrap()
+            .prologue(prologue)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut out = vec![0u8; MAX_NOISE_MSG];
+        let n = hs.write_message(payload, &mut out).unwrap();
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn handshake_sizes_match_the_spec() {
+        let a = StaticKeypair::generate().unwrap();
+        let b = StaticKeypair::generate().unwrap();
+        let h = hello("A");
+        let (_, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &h).unwrap();
+        assert_eq!(m1.len(), 96 + 1568 + h.encoded_len());
+        let acc = respond(&b, &m1, &h, secret).unwrap();
+        assert_eq!(acc.reply.len(), 1568 + 48 + h.encoded_len());
+    }
+
+    #[test]
+    fn tampered_reply_is_rejected() {
+        let a = StaticKeypair::generate().unwrap();
+        let b = StaticKeypair::generate().unwrap();
+        // First and last byte of the ciphertext, then of message 2.
+        for at in [0, 1567, 1568, usize::MAX] {
+            let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &hello("A")).unwrap();
+            let mut reply = respond(&b, &m1, &hello("B"), secret).unwrap().reply;
+            let at = at.min(reply.len() - 1);
+            reply[at] ^= 1;
+            assert!(init.read_reply(&reply).is_err(), "byte {at}");
+        }
+        for len in [0, 1567, 1568] {
+            let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &hello("A")).unwrap();
+            let reply = respond(&b, &m1, &hello("B"), secret).unwrap().reply;
+            assert!(init.read_reply(&reply[..len]).is_err(), "length {len}");
+        }
+    }
+
+    #[test]
+    fn ciphertext_from_another_handshake_is_rejected() {
+        let a = StaticKeypair::generate().unwrap();
+        let b = StaticKeypair::generate().unwrap();
+        let reply = |m1: &[u8]| respond(&b, m1, &hello("B"), secret).unwrap().reply;
+        let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &hello("A")).unwrap();
+        let mut mixed = reply(&m1);
+        mixed[..1568].copy_from_slice(&reply(&m1)[..1568]);
+        assert!(init.read_reply(&mixed).is_err());
+    }
+
+    #[test]
+    fn missing_or_invalid_kem_key_is_rejected() {
+        let a = StaticKeypair::generate().unwrap();
+        let b = StaticKeypair::generate().unwrap();
+        let plain_hello = hello("A").encode_to_vec();
+        for payload in [plain_hello, vec![], vec![1; 1567], vec![0xff; 1568]] {
+            let m1 = message_1(&a, &b, SESSION_PROLOGUE, &payload);
+            let err = respond(&b, &m1, &hello("B"), secret).err().unwrap();
+            assert!(matches!(err, Error::Malformed(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn version_1_peer_is_rejected() {
+        let a = StaticKeypair::generate().unwrap();
+        let b = StaticKeypair::generate().unwrap();
+        let m1 = message_1(&a, &b, b"pairline-session-v1", &hello("A").encode_to_vec());
+        assert!(matches!(respond(&b, &m1, &hello("B"), secret), Err(Error::Noise(_))));
+    }
+
+    /// The ML-KEM secret has to matter: a responder that knows the pair
+    /// secret but skips the KEM must not be able to complete a handshake.
+    #[test]
+    fn reply_without_the_kem_secret_is_rejected() {
+        let a = StaticKeypair::generate().unwrap();
+        let b = StaticKeypair::generate().unwrap();
+        let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &hello("A")).unwrap();
+        let mut hs = snow::Builder::new(pattern().unwrap())
+            .local_private_key(b.private_bytes())
+            .unwrap()
+            .psk(2, &SECRET)
+            .unwrap()
+            .prologue(SESSION_PROLOGUE)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+        let mut buf = vec![0u8; MAX_NOISE_MSG];
+        hs.read_message(&m1, &mut buf).unwrap();
+        let mut reply = vec![0u8; MAX_NOISE_MSG];
+        let n = hs
+            .write_message(&hello("B").encode_to_vec(), &mut reply[1568..])
+            .unwrap();
+        reply.truncate(1568 + n);
+        assert!(init.read_reply(&reply).is_err());
     }
 }

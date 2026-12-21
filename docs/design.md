@@ -8,9 +8,10 @@ is authoritative where the two differ.
 
 Build a Kotlin + Jetpack Compose app around a small Rust protocol core. Phones on the same Wi-Fi pair by scanning a QR code, which carries the host phone's public key and a one-time secret. After that they reconnect over TCP using the Noise Protocol Framework, with no server anywhere.
 
-- **Pairing:** QR scan → `Noise_XKpsk3` handshake. If a phone can't scan, type a 6-digit code instead → SPAKE2 → `Noise_XXpsk3`.
+- **Pairing:** QR scan → `Noise_XKpsk3` handshake.
 - **Reconnecting:** mDNS/DNS-SD discovery → `Noise_IKpsk2` (one round trip, both sides authenticated, forward secret).
-- **Crypto core:** Rust (`snow`, `spake2`, `prost`), exposed to Kotlin through UniFFI. The core never touches sockets: Kotlin moves bytes and the core turns them into events.
+- **Post-quantum:** both handshakes also run ML-KEM-1024 and mix its secret into the PSK, so recorded traffic stays safe if X25519 is broken ([post-quantum.md](post-quantum.md)).
+- **Crypto core:** Rust (`snow`, `ml-kem`, `prost`), exposed to Kotlin through UniFFI. The core never touches sockets: Kotlin moves bytes and the core turns them into events.
 - **At rest:** Room on SQLCipher. Its key and the identity key are wrapped by an Android Keystore AES key.
 - **Platform:** target API 37 (Android 17), minimum API 26 (Android 8). On Android 17 that means asking for the new `ACCESS_LOCAL_NETWORK` runtime permission.
 
@@ -53,7 +54,7 @@ Each decision below lists the options considered, with the chosen one first.
 | Secure channel | **Noise Framework**; TLS 1.3 with pinned self-signed certs; hand-rolled ECDH + AEAD | Noise. Built for pinned raw public keys, small, and has formal analyses of its patterns. TLS works but certificate plumbing adds bulk for no gain. Hand-rolled schemes are where bugs live. |
 | Noise library | **`snow` (Rust)**; Signal's `noise-java` fork; newer Kotlin ports | `snow`: active, rev-34 complete except the fallback modifier, widely used. It is unaudited ([snow](https://github.com/mcginty/snow)), so wrap it with test vectors and fuzzing. |
 | Cipher suite | **25519 / ChaChaPoly / BLAKE2s**; P-256 / AES-GCM | 25519 + ChaChaPoly: constant-time and fast on phones without AES instructions. |
-| Pairing | **QR code + one-time secret**; 6-digit code via PAKE; SAS comparison after plain `XX`; Bluetooth; NFC | QR primary, code fallback. A plain SAS check is weak: a man-in-the-middle can grind ephemeral keys until two 6-digit codes collide (about 2^20 tries) unless the protocol adds a commitment round. A PAKE gives the attacker one guess per attempt. |
+| Pairing | **QR code + one-time secret**; 6-digit code via PAKE; SAS comparison after plain `XX`; Bluetooth; NFC | QR only. The 6-digit code was dropped on 2026-12-20: SPAKE2 relies on the same maths as X25519, so if that is broken, one recording reveals the pair secret. A plain SAS check is weak: a man-in-the-middle can grind ephemeral keys until two 6-digit codes collide (about 2^20 tries) unless the protocol adds a commitment round. A PAKE gives the attacker one guess per attempt. |
 | Transport | **TCP on the LAN**; UDP + custom reliability; WebRTC; Wi-Fi Direct; Wi-Fi Aware | TCP: reliable, ordered, simple. WebRTC drags in signalling and ICE for no benefit on one LAN. Wi-Fi Direct and Aware are flaky across vendors; keep them as later fallbacks. |
 | Discovery | **NsdManager (DNS-SD/mDNS)**; UDP broadcast; addresses from the QR only | NSD for reconnects. The QR carries IP and port, so pairing doesn't depend on discovery. |
 | Serialization | **Protobuf (`prost` in the core)**; CBOR; JSON | Protobuf: compact, schema'd, evolvable fields. |
@@ -68,7 +69,7 @@ The app has five layers. A sans-IO Rust core does every cryptographic operation;
 1. *UI — Compose screens: Pair, Chats, Files, Settings · ViewModels + StateFlow.*
 2. *Kotlin services — Connections (TCP, outbox) · Discovery (NSD, peer tags) · Pairing UI (QR, camera) · Repository (Room DAOs).*
 3. *UniFFI-generated Kotlin bindings — bytes and events cross here.*
-4. *Rust core (sans-IO, no sockets) — Noise (snow) · Pairing (SPAKE2, PSKs) · Wire format (frames, prost) · Keys (BLAKE2s, zeroize).*
+4. *Rust core (sans-IO, no sockets) — Noise (snow) · Pairing (ML-KEM, PSKs) · Wire format (frames, prost) · Keys (BLAKE2s, zeroize).*
 5. *Android platform — Keystore (StrongBox/TEE) · SQLCipher (encrypted DB) · NsdManager (DNS-SD) · Sockets (Wi-Fi network), linked to Phone B (same app, paired) by TCP + Noise and mDNS.*
 
 Read it top down: a screen action goes through a Kotlin service, crosses the UniFFI bridge into the core, and comes back as bytes for the socket. Kotlin unwraps keys with the Keystore and passes them into the core at startup.
@@ -88,18 +89,12 @@ Each install generates one long-term X25519 static key pair on first launch. Dev
 1. A taps **Add device**. It opens a TCP listener on a random port and generates a 32-byte one-time secret `K` (valid 2 minutes, single use).
 2. A shows a QR code: `pairline://pair?v=1&a=<IPv4,IPv6>&p=<port>&s=<A static pub>&k=<K>&n=<A display name>`, binary fields and the name base64url. That fits a QR code with ECC level M.
 3. B scans it and connects to the address and port.
-4. B is the Noise initiator with `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `"pairline-pair-v2"`, A's static key from the QR, and `K` as the PSK. `XK` proves A holds the key in the QR. The PSK proves B saw the QR. B's static key travels encrypted.
+4. B is the Noise initiator with `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `"pairline-pair-v3"`, A's static key from the QR, and `K` mixed with an ML-KEM-1024 secret as the PSK. `XK` proves A holds the key in the QR. The PSK proves B saw the QR. B's static key travels encrypted.
 5. Handshake payloads carry a protobuf `Hello`: display name, device model, protocol versions, capabilities.
 6. A shows **"Pair with Bob's Pixel 9?"** with Accept and Decline, plus a 6-digit check code from the handshake hash, which B shows too. This is the backstop against a bystander who photographed the QR. A can then accept.
 7. A sends one encrypted accept-or-decline message. An acceptance carries `pair_secret`: 32 random bytes A generates when its user taps Accept. B stores the peer only if A accepted, because a wrong secret fails only at A. Both then store peer key + pair secret + name, and close. `K` is erased whether or not the pairing worked. (Version 1 derived `pair_secret` from the handshake hash, which Noise doesn't promise is secret.)
 
-**Fallback path: 6-digit code** (camera broken or refused).
-
-1. A shows a 6-digit code and advertises `_pairline-pair._tcp` over NSD for 2 minutes.
-2. B lists nearby pairing hosts; the user picks A and types the code.
-3. Both run SPAKE2 (`spake2` crate, Ed25519 group), with the two device IDs as identities. The output key becomes the PSK for `Noise_XXpsk3`, which exchanges both static keys.
-4. A wrong code makes the handshake fail. A allows 3 failures, then regenerates the code. An attacker's odds are about 3 in a million per code.
-5. Steps 5–7 of the QR path follow unchanged.
+**No code fallback.** A phone that can't scan can't pair. A replacement would need a full-length secret, not a short code; see [post-quantum.md](post-quantum.md).
 
 Unpairing deletes the peer row and its pair secret on this phone and sends an `Unpair` message over an authenticated session if the peer is reachable.
 
@@ -115,7 +110,7 @@ Paired phones find each other with DNS-SD and open a fresh Noise session every t
 - **One-way discovery.** If the lower-ID phone doesn't connect within a few seconds of the higher-ID phone seeing its tag, the higher-ID phone connects instead. NSD often works in only one direction.
 - **Leaks:** the number of tags shows roughly how many peers a phone has. Pad to a fixed count with random tags if that matters.
 
-**Handshake.** `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, as in WireGuard, prologue `"pairline-session-v1"`, PSK = `pair_secret`. The initiator already knows the responder's static key, so it is one round trip. The responder looks up the initiator's decrypted static key in its peer table and drops unknown keys silently.
+**Handshake.** `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, as in WireGuard, prologue `"pairline-session-v2"`, PSK = `pair_secret` mixed with a fresh ML-KEM-1024 secret. The initiator already knows the responder's static key, so it is one round trip. The responder looks up the initiator's decrypted static key in its peer table and drops unknown keys silently.
 
 **Replays.** Message 1 can be recorded and replayed: the responder will answer it, though the attacker can't finish the session. So a responder treats a peer as connected only once the first valid transport message arrives from it, and never drops an existing session for that peer before then. The initiator's `Hello` in message 1 is protected only by the two static keys, not forward secret, so it carries nothing beyond what pairing already exchanged.
 
@@ -208,7 +203,7 @@ Phases ship in order; each ends with a security review. Phase 1 is the design in
 Phase 2 lets paired phones reach each other anywhere, using [iroh](https://docs.rs/crate/iroh/latest) 1.x inside the Rust core. Iroh dials peers by public key, tries a direct QUIC connection by hole punching, and falls back to a relay server.
 
 - **Expect a relay share:** an independent 2026 measurement of a similar system found hole punching succeeds about 70% of the time ([Trautwein et al., IMC '26](https://arxiv.org/abs/2604.12484)). Plan for 10–30% of connections going through a relay.
-- **Pairing additions:** the QR code (and the code fallback's handshake payload) also carries the host's iroh endpoint ID and home relay URL. Pairing itself stays in person.
+- **Pairing additions:** the QR code also carries the host's iroh endpoint ID and home relay URL. Pairing itself stays in person.
 - **Noise stays on top:** the existing `IKpsk2` session runs inside one iroh QUIC stream. Pinned keys and the wire protocol are then the same on LAN and internet, and a relay only ever sees Noise ciphertext. The cost is double encryption, which is small.
 - **Transport abstraction:** Kotlin's connection manager gains a second transport. It prefers the LAN TCP path when NSD finds the peer and uses iroh otherwise. Whether iroh's own local discovery could replace the NSD path is unverified.
 - **Reachability:** the phone is reachable only while the app is open, or during a foreground service. Phase 4 handles delivery to closed apps.
@@ -269,7 +264,7 @@ The relay, mailbox and TURN configuration should all be settings that can be cha
 
 The app is licensed under MPL-2.0: anyone who distributes changes to its files must publish those changes, but the code can be combined with other code under other terms ([MPL 2.0 FAQ](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)). This is not legal advice.
 
-- **Dependencies fit:** snow, spake2, iroh, prost, vodozemac and the AndroidX libraries are MIT or Apache-2.0; UniFFI is MPL-2.0 itself. AGPL and GPL-only libraries are excluded, which rules out `libsignal`.
+- **Dependencies fit:** snow, ml-kem, iroh, prost, vodozemac and the AndroidX libraries are MIT or Apache-2.0; UniFFI is MPL-2.0 itself. AGPL and GPL-only libraries are excluded, which rules out `libsignal`.
 - **GPL reuse:** MPL-2.0 is GPL-compatible by default, so GPL projects can reuse the code.
 - **Servers:** MPL applies only when software is distributed, so a modified relay or mailbox run as a service needn't be published. If that matters for the mailbox Worker, license that component under AGPL-3.0 separately.
 - **Two build flavours:**
@@ -285,7 +280,7 @@ Pin exact versions at project start. The ones named here were current as of this
 | Layer | Library / tool | Role |
 | --- | --- | --- |
 | Rust core | [`snow`](https://github.com/mcginty/snow) 0.10 | Noise handshakes and transport |
-| Rust core | [`spake2`](https://docs.rs/spake2) 0.4 (RustCrypto) | Code-based pairing fallback; unaudited, like `snow` |
+| Rust core | [`ml-kem`](https://docs.rs/ml-kem) 0.3 (RustCrypto) | Post-quantum half of the hybrid handshakes; unaudited, like `snow` |
 | Rust core | `blake2`, `blake3`, `zeroize`, `getrandom` | Tag and key derivation, file hashes, key hygiene, randomness |
 | Rust core | `prost` (+ `protox` at build time) | Protobuf wire messages |
 | Bridge | [UniFFI](https://github.com/mozilla/uniffi-rs) 0.33 + `cargo-ndk` | Kotlin bindings, builds for arm64-v8a, armeabi-v7a, x86_64 |
@@ -311,7 +306,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 
 **Risks**
 
-- **Unaudited libraries:** neither `snow` nor `spake2` has a formal third-party audit. Mitigate with official Noise test vectors, interop tests against a second implementation (for example Go `flynn/noise`), fuzzing, and an external review before release.
+- **Unaudited libraries:** neither `snow` nor `ml-kem` has a formal third-party audit. Mitigate with official Noise test vectors, interop tests against a second implementation (for example Go `flynn/noise`), fuzzing, and an external review before release.
 - **Rust build complexity:** NDK toolchains, ABI splits and UniFFI version bumps cost time. If that outweighs the benefit, the fallback is pure Kotlin: a maintained Noise port on the JCA (X25519 and ChaCha20-Poly1305 are in Conscrypt), with the same protocol and wire format.
 - **Client isolation:** common on public and office Wi-Fi. The hotspot fallback covers it, at the cost of one more permission and a clumsier flow.
 - **Vendor NSD bugs:** the QR path doesn't depend on NSD, but reconnects do. Plan device-lab testing on Samsung, Xiaomi and Pixel.
@@ -319,7 +314,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 **Open questions**
 
 - Which payloads beyond text, files and calls matter (sync, location, something else)? That decides chunking and priorities.
-- Post-quantum: is hybrid ML-KEM needed? It would have to cover pairing, Noise sessions and the phase 4 ratchet together; vodozemac has no post-quantum mode today.
+- Post-quantum: pairing and sessions are done. Calls (phase 3) and the mailbox ratchet (phase 4) still need an answer; vodozemac has no post-quantum mode today. See [post-quantum.md](post-quantum.md).
 - Should more than two devices share a conversation (groups)? That would point to MLS rather than pairwise sessions.
 
 **Build order (phase 1)**
@@ -331,9 +326,9 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 5. NSD discovery with rotating tags; `IKpsk2` reconnects.
 6. Messaging UI, outbox and acks.
 7. File transfer with resume.
-8. Code fallback (SPAKE2), hotspot fallback, foreground service.
+8. Hotspot fallback, foreground service.
 9. External security review, then beta.
 
 Phases 2–4 follow the roadmap above. Each ends with its own security review before release.
 
-**Sources:** [Android local network permission](https://developer.android.com/privacy-and-security/local-network-permission) · [snow](https://github.com/mcginty/snow) · [spake2](https://docs.rs/spake2) · [UniFFI](https://github.com/mozilla/uniffi-rs) · [androidx.security.crypto](https://developer.android.com/reference/kotlin/androidx/security/crypto/package-summary) · [Noise Protocol Framework](https://noiseprotocol.org/)
+**Sources:** [Android local network permission](https://developer.android.com/privacy-and-security/local-network-permission) · [snow](https://github.com/mcginty/snow) · [ml-kem](https://docs.rs/ml-kem) · [UniFFI](https://github.com/mozilla/uniffi-rs) · [androidx.security.crypto](https://developer.android.com/reference/kotlin/androidx/security/crypto/package-summary) · [Noise Protocol Framework](https://noiseprotocol.org/)

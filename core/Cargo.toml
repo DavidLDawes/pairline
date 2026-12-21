@@ -6,4 +6,4 @@ members = ["crates/p2p-core", "crates/p2p-ffi", "crates/p2p-testkit"]
 edition = "2024"
 license = "MPL-2.0"
 repository = "https://github.com/DavidLDawes/pairline"
-rust-version = "1.88"
+rust-version = "1.89"

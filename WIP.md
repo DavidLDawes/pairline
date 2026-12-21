@@ -5,7 +5,13 @@ status; this file tracks only what is left from that session. Steps are in the
 recommended order. PR #5 is merged, and the local build and the app's first run
 are checked (results are in `CLAUDE.md`).
 
-## 1. Next feature: SQLCipher database and peer table
+## 1. Next features
+
+**First, QR pairing.** Show the invite as a QR code, scan it with the camera, and
+remove the text invite. An invite sent through another app is the main way its
+secret can leak (see `docs/post-quantum.md`).
+
+**Then the SQLCipher database and peer table.**
 
 Two emulators now pair by text invite, connect by typed IP and chat (see
 `CLAUDE.md`). Next in the phase 1 build order:
@@ -26,6 +32,8 @@ Two emulators now pair by text invite, connect by typed IP and chat (see
   `StrongBoxUnavailableException` (API 28), but minSdk is 26. Run the app on an
   API 26 emulator to see whether it really breaks there, then fix or baseline
   them and add lint to CI.
+- Run the new `session_payloads` fuzz target; it has only been compiled so far.
+- Check hybrid handshake speed and app size on a real phone.
 - Add the official Noise test vectors, and an interop test against a second
   Noise implementation (for example Go `flynn/noise`).
 - Bump the AndroidX versions in `libs.versions.toml` (`activityCompose`,
@@ -42,8 +50,8 @@ Two emulators now pair by text invite, connect by typed IP and chat (see
 
 ## 3. Open decisions (owner: David)
 
-- Post-quantum (hybrid ML-KEM): decide before beta. Adding it later would
-  likely mean everyone pairs again.
+- Post-quantum protection for calls and mailbox messages. Pairing and sessions
+  are done (`docs/post-quantum.md`).
 - Groups (would point to MLS), and payloads beyond text, files and calls.
 
 ## 4. Final step

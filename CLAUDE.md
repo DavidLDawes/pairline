@@ -9,8 +9,8 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
 ## Layout
 
 - `proto/envelope.proto` — wire messages; compiled into Rust by `p2p-core/build.rs` (protox, no `protoc` needed).
-- `core/` — Rust workspace (MSRV 1.88, edition 2024).
-  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3`; the host's `PairDecision` carries the random `pair_secret`), `session` (`Noise_IKpsk2`, auto-rekey). Never opens sockets or touches storage.
+- `core/` — Rust workspace (MSRV 1.89, edition 2024).
+  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3`; the host's `PairDecision` carries the random `pair_secret`), `session` (`Noise_IKpsk2`, auto-rekey), `hybrid` (ML-KEM-1024 secret mixed into both PSKs). Never opens sockets or touches storage.
   - `crates/p2p-ffi` — UniFFI bindings; library name `pairline_core`, Kotlin package `io.github.davidldawes.pairline.core`; `uniffi-bindgen` binary.
   - `crates/p2p-testkit` — in-memory end-to-end tests over re-chunked framed streams.
   - `fuzz/` — cargo-fuzz targets (nightly, outside the workspace).
@@ -43,7 +43,7 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 
 - Every source file starts with `// SPDX-License-Identifier: MPL-2.0` (or the comment syntax of its language).
 - Commits carry a DCO sign-off (`git commit -s`). The initial scaffold commit does not.
-- Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the affected prologue (now `pairline-pair-v2`, `pairline-session-v1`).
+- Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the affected prologue (now `pairline-pair-v3`, `pairline-session-v2`).
 - Keep `p2p-core` sans-IO and free of platform code. Key material in `zeroize` types; Kotlin clears `ByteArray` keys after use and never puts keys in `String`s.
 - New Rust dependencies must pass `cargo deny check`.
 
@@ -52,7 +52,8 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 **Hand-off in progress:** read `WIP.md` first. It lists what's left from the 2026-12-20 session, in order. Delete it once caught up.
 
 Done:
-- Rust core: keys, framing, QR pairing (v2: the host's `PairDecision` carries a random `pair_secret`), sessions with rekeying; 22 tests, clippy clean, cargo-deny clean.
+- Rust core: keys, framing, QR pairing (v2: the host's `PairDecision` carries a random `pair_secret`), sessions with rekeying; 36 tests, clippy clean, cargo-deny clean.
+- Hybrid post-quantum key exchange (pairing v3, session v2): decided and built in the core; `docs/post-quantum.md` has the reasons. There is no fallback to the old handshakes, so both phones need the same version. Pairings made before it keep working (checked between two emulators by updating the app over a v2 pairing; an old and a new build refuse each other cleanly).
 - Pairing hardening: the 120 s invite deadline applies to message 3 too; the bindings wipe key buffers passed in from Kotlin.
 - UniFFI bindings generate cleanly for Kotlin.
 - Android skeleton: module layout, flavours, manifest permissions, backup exclusions, Keystore-wrapped identity, a screen showing the device ID.
@@ -70,19 +71,19 @@ Local setup notes (Windows):
 - The MSVC Rust toolchain needs Visual Studio Build Tools with the C++ workload **and a Windows SDK**. Without the SDK, rustc can't locate MSVC's `link.exe` and falls back to Git's `/usr/bin/link`, failing with `link: extra operand`.
 - Install the pinned NDK before the first Android build: `sdkmanager --install "ndk;30.0.16248370"` (the `ndk` version in `libs.versions.toml`). Without it, `:core-bindings:cargoNdkBuild` failed with `NDK is not installed`; Gradle did not download it.
 - When a script captures `gradlew` output, send it to a file. The Gradle daemon can hold a pipe open, so the caller hangs after the build ends.
-- Two emulators: run `adb -s <host> forward tcp:<port> tcp:<port>` for the listener's port (sessions prefer 47470; the invite's `p=` for pairing) and enter `10.0.2.2:<port>` on the other one. When two run at once, one may fail to join the simulated Wi-Fi; host on the one that did.
+- Two emulators: run `adb -s <host> forward tcp:<port> tcp:<port>` for the listener's port (sessions prefer 47470; the invite's `p=` for pairing) and enter `10.0.2.2:<port>` on the other one. When two run at once, one may fail to join the simulated Wi-Fi; host on the one that did. Right after the listening app starts, the first connection through the forward often times out after 5 s at the TCP level (seen with old and new builds); try again.
 
 ## Next steps
 
 1. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
-   - SQLCipher database + peer table, replacing `PeerTable` (Room + `net.zetetic:sqlcipher-android`), passphrase wrapped by `KeyWrapper`;
    - QR pairing screens end to end (host: ServerSocket + `PairingHost`, ZXing QR; joiner: CameraX scanner + `PairingJoiner`); the handshake, Accept prompt and permission request exist, so this swaps the text invite for QR;
+   - SQLCipher database + peer table, replacing `PeerTable` (Room + `net.zetetic:sqlcipher-android`), passphrase wrapped by `KeyWrapper`;
    - NSD discovery with rotating per-direction TXT tags (`_pairline._tcp`), reconnects; count a peer as connected only after its first valid transport message (replay rule);
-   - messaging UI, outbox and acks; file transfer with resume; SPAKE2 code fallback; hotspot fallback; foreground service.
+   - messaging UI, outbox and acks; file transfer with resume; hotspot fallback; foreground service.
 2. Add official Noise test vectors and an interop test against a second Noise implementation.
 
 ## Open questions (owner: David)
 
 - Payloads beyond text, files and calls?
-- Post-quantum (hybrid ML-KEM) — needed now or later? Would have to cover pairing, sessions and the phase 4 ratchet together.
+- Post-quantum protection for calls (phase 3) and mailbox messages (phase 4); pairing and sessions are done.
 - Group conversations (would point to MLS)?
