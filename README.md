@@ -4,7 +4,8 @@ Private, end-to-end encrypted messaging between phones you pair in person.
 
 Two phones on the same Wi-Fi pair by scanning a QR code. After that they talk
 directly over the local network using the [Noise Protocol
-Framework](https://noiseprotocol.org/), with no accounts and no servers.
+Framework](https://noiseprotocol.org/), with no accounts and no servers. Key
+exchange is hybrid: X25519 plus post-quantum ML-KEM-1024.
 Internet connections, calls and optional offline delivery come in later phases.
 
 > **Status:** early development (phase 1). The Rust protocol core (QR pairing,
@@ -35,7 +36,7 @@ docs/             Design and protocol documents
 
 ## Building
 
-**Rust core** (needs Rust 1.88+):
+**Rust core** (needs Rust 1.89+):
 
 ```sh
 cd core
@@ -73,6 +74,7 @@ every pull request.
 
 - [Design overview](docs/design.md)
 - [Protocol specification](docs/protocol.md)
+- [Post-quantum key exchange](docs/post-quantum.md)
 
 ## Licence
 

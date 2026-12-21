@@ -19,7 +19,10 @@ app (`android/`), and any server components (`server/`).
 
 Known limitations, documented in [docs/design.md](docs/design.md):
 
-- No post-quantum key exchange.
-- The Noise (`snow`) and SPAKE2 (`spake2`) libraries have not been formally
+- Key exchange is hybrid (X25519 and ML-KEM-1024), but the way the two are
+  combined is our own and has not been reviewed. Names and identity keys sent
+  early in a handshake have X25519 protection only. See
+  [docs/post-quantum.md](docs/post-quantum.md).
+- The Noise (`snow`) and ML-KEM (`ml-kem`) libraries have not been formally
   audited.
 - A compromised or rooted phone is out of scope.

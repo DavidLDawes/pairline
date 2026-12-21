@@ -1,12 +1,13 @@
 # Pairline protocol
 
-Pairing is version 2 (`pairline-pair-v2`); sessions are version 1
-(`pairline-session-v1`).
+Pairing is version 3 (`pairline-pair-v3`); sessions are version 2
+(`pairline-session-v2`).
 
 This is the wire protocol as implemented in `core/crates/p2p-core`. Any
 change to bytes on the wire must update this file in the same pull request.
 
-All handshakes use the Noise suite `25519_ChaChaPoly_BLAKE2s`.
+All handshakes use the Noise suite `25519_ChaChaPoly_BLAKE2s`, with an
+ML-KEM-1024 secret mixed into the PSK (see [Hybrid PSK](#hybrid-psk)).
 
 ## Identities
 
@@ -19,7 +20,38 @@ All handshakes use the Noise suite `25519_ChaChaPoly_BLAKE2s`.
 ## Framing
 
 A TCP stream carries frames: `u16 length (big-endian) || payload`. A payload
-is exactly one Noise message, at most 65,535 bytes.
+is exactly one Noise message (the session reply also carries an ML-KEM
+ciphertext in front), at most 65,535 bytes.
+
+## Hybrid PSK
+
+Each handshake also runs one ML-KEM-1024 (FIPS 203) exchange. The Noise
+initiator makes a fresh key pair and sends the public key; the responder
+encapsulates to it and returns the ciphertext. Both then compute:
+
+```
+hybrid_psk(label, base) = keyed BLAKE2s-256, with key = base and
+    message = label || shared secret (32) || public key (1568) || ciphertext (1568)
+```
+
+| Handshake | `label` (ASCII) | `base` |
+| --- | --- | --- |
+| Pairing | `pairline-pair-v3 psk` | `k` from the invite |
+| Session | `pairline-session-v2 psk` | `pair_secret` |
+
+- The responder rejects a public key of the wrong length or with coefficients
+  that aren't reduced (the FIPS 203 check).
+- A changed ciphertext gives a different PSK, so the Noise handshake fails.
+- The key pair is used for one handshake and then wiped.
+- There is no fallback to a handshake without ML-KEM.
+
+**Test vector:** with key generation seed `d || z` = bytes `00` to `3f`,
+encapsulation randomness 32 bytes of `07`, and `base` 32 bytes of `05`:
+
+```
+pairing: d92aaebebf71d96fb1a401ba919eb3922cc4048c35d1442ead79ebc74b6c3074
+session: c4f65d3e3db31f070d74db54a3f935647deafe1c0292c1db2b72600001326288
+```
 
 ## Pairing (QR path)
 
@@ -46,12 +78,13 @@ invite being created; any failure burns it.
 
 ### Handshake
 
-`Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-pair-v2`, PSK =
-`k`. The joiner is the initiator and uses the host static key from the invite.
+`Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-pair-v3`, PSK =
+`hybrid_psk("pairline-pair-v3 psk", k)`. The joiner is the initiator and uses
+the host static key from the invite.
 
 ```
-joiner -> host : e, es              payload: empty
-host -> joiner : e, ee              payload: host Hello
+joiner -> host : e, es              payload: ML-KEM public key
+host -> joiner : e, ee              payload: ML-KEM ciphertext || host Hello
 joiner -> host : s, se, psk         payload: joiner Hello
 ```
 
@@ -80,22 +113,19 @@ and send it encrypted.
 
 Each side stores: peer static key, `pair_secret`, peer display name.
 
-### Code path (fallback, not yet implemented)
-
-A 6-digit code typed by the joiner drives SPAKE2 (Ed25519 group, device IDs
-as identities); its output becomes the PSK for
-`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`. Specified in the design document;
-to be added here when implemented.
-
 ## Sessions (paired peers)
 
-`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-session-v1`, PSK =
-`pair_secret`.
+`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-session-v2`, PSK =
+`hybrid_psk("pairline-session-v2 psk", pair_secret)`.
 
 ```
-initiator -> responder : e, es, s, ss       payload: initiator Hello
-responder -> initiator : e, ee, se, psk     payload: responder Hello
+initiator -> responder : e, es, s, ss       payload: ML-KEM public key || initiator Hello
+responder -> initiator : ML-KEM ciphertext, followed in the same frame by
+                         e, ee, se, psk     payload: responder Hello
 ```
+
+The ciphertext is outside the Noise message because the initiator needs it to
+compute the PSK before it can read that message.
 
 The responder reads message 1, looks up the initiator's static key in its
 paired-peer table, and only then sets the PSK. Unknown keys get no reply.
@@ -130,4 +160,5 @@ breaking change bumps the affected prologue string (`-v2`, `-v3`, ...), so
 mismatched builds fail cleanly at the handshake.
 
 History: pairing v2 moved `pair_secret` from a handshake-hash derivation into
-the host's `PairDecision`.
+the host's `PairDecision`. Pairing v3 and session v2 added ML-KEM-1024 to the
+PSK. Stored peers and pair secrets from pairing v2 still work.

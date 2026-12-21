@@ -7,13 +7,15 @@
 //! `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s` as initiator:
 //!
 //! ```text
-//!   joiner -> host : e, es                (msg 1, empty payload)
-//!   host -> joiner : e, ee                (msg 2, host Hello)
+//!   joiner -> host : e, es                (msg 1, ML-KEM public key)
+//!   host -> joiner : e, ee                (msg 2, ML-KEM ciphertext, host Hello)
 //!   joiner -> host : s, se, psk           (msg 3, joiner Hello)
 //! ```
 //!
-//! `XK` proves the host holds the key in the QR. The PSK proves the joiner saw
-//! the QR. Both sides end with the peer's static key and a 6-digit check code
+//! `XK` proves the host holds the key in the QR. The PSK mixes the QR's secret
+//! with a fresh ML-KEM-1024 secret (see `hybrid`): the first proves the joiner
+//! saw the QR, the second protects a recorded pairing if X25519 is ever broken
+//! and the QR leaks. Both sides end with the peer's static key and a 6-digit check code
 //! to show on both screens.
 //!
 //! The joiner cannot tell from the handshake alone whether the host accepted
@@ -30,13 +32,14 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use prost::Message;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::hybrid::{self, EphemeralKem, Purpose};
 use crate::keys::{self, KEY_LEN, StaticKeypair};
 use crate::proto::{Envelope, Hello, PairDecision, envelope::Body};
 use crate::session::Session;
 use crate::{Error, Result, SUITE};
 
 /// Noise prologue for pairing; bump on breaking changes.
-pub const PAIR_PROLOGUE: &[u8] = b"pairline-pair-v2";
+pub const PAIR_PROLOGUE: &[u8] = b"pairline-pair-v3";
 
 /// How long an invite stays valid.
 pub const INVITE_TTL: Duration = Duration::from_secs(120);
@@ -61,7 +64,7 @@ pub struct PairingInvite {
     pub port: u16,
     /// Host static public key.
     pub host_static: [u8; KEY_LEN],
-    /// One-time pairing secret, used as the Noise PSK.
+    /// One-time pairing secret, mixed into the Noise PSK.
     pub secret: Zeroizing<[u8; 32]>,
     /// Host display name, shown to the joiner before connecting.
     pub name: String,
@@ -200,6 +203,7 @@ fn finish(hs: &snow::HandshakeState, peer_hello: Hello) -> Result<PairingResult>
 /// The phone showing the QR code (Noise responder).
 pub struct PairingHost {
     hs: Option<snow::HandshakeState>,
+    secret: Zeroizing<[u8; 32]>,
     hello: Vec<u8>,
     created: Instant,
     got_first: bool,
@@ -216,7 +220,6 @@ impl PairingHost {
         let secret = keys::random_bytes::<32>()?;
         let hs = snow::Builder::new(pattern()?)
             .local_private_key(identity.private_bytes())?
-            .psk(3, &secret)?
             .prologue(PAIR_PROLOGUE)?
             .build_responder()?;
         let invite = PairingInvite {
@@ -224,11 +227,12 @@ impl PairingHost {
             addrs,
             port,
             host_static: identity.public,
-            secret,
+            secret: secret.clone(),
             name: hello.display_name.clone(),
         };
         let host = Self {
             hs: Some(hs),
+            secret,
             hello: hello.encode_to_vec(),
             created: Instant::now(),
             got_first: false,
@@ -251,24 +255,18 @@ impl PairingHost {
         if self.got_first {
             return Err(Error::State("read_first called twice"));
         }
-        let hs = self.hs.as_mut().ok_or(Error::State("pairing host already used"))?;
+        // Single use: taking the state here means any failure burns the invite.
+        let mut hs = self.hs.take().ok_or(Error::State("pairing host already used"))?;
         let mut buf = vec![0u8; MAX_NOISE_MSG];
-        let res = hs.read_message(msg1, &mut buf).and_then(|_| {
-            let mut out = vec![0u8; MAX_NOISE_MSG];
-            let n = hs.write_message(&self.hello, &mut out)?;
-            out.truncate(n);
-            Ok(out)
-        });
-        match res {
-            Ok(out) => {
-                self.got_first = true;
-                Ok(out)
-            }
-            Err(e) => {
-                self.hs = None; // single use: any failure burns the invite
-                Err(e.into())
-            }
-        }
+        let n = hs.read_message(msg1, &mut buf)?;
+        let (ciphertext, psk) = hybrid::respond(Purpose::Pairing, &self.secret, &buf[..n])?;
+        hs.set_psk(3, psk.as_ref())?;
+        let mut out = vec![0u8; MAX_NOISE_MSG];
+        let n = hs.write_message(&[&ciphertext[..], &self.hello].concat(), &mut out)?;
+        out.truncate(n);
+        self.hs = Some(hs);
+        self.got_first = true;
+        Ok(out)
     }
 
     /// Handle message 3. On success the caller shows the joiner's name and
@@ -343,6 +341,8 @@ pub fn open_decision(session: &mut Session, ciphertext: &[u8]) -> Result<Option<
 /// The phone that scanned the QR code (Noise initiator).
 pub struct PairingJoiner {
     hs: snow::HandshakeState,
+    kem: EphemeralKem,
+    secret: Zeroizing<[u8; 32]>,
     hello: Vec<u8>,
 }
 
@@ -352,15 +352,17 @@ impl PairingJoiner {
         let mut hs = snow::Builder::new(pattern()?)
             .local_private_key(identity.private_bytes())?
             .remote_public_key(&invite.host_static)?
-            .psk(3, &invite.secret)?
             .prologue(PAIR_PROLOGUE)?
             .build_initiator()?;
+        let kem = EphemeralKem::generate()?;
         let mut out = vec![0u8; MAX_NOISE_MSG];
-        let n = hs.write_message(&[], &mut out)?;
+        let n = hs.write_message(kem.public(), &mut out)?;
         out.truncate(n);
         Ok((
             Self {
                 hs,
+                kem,
+                secret: invite.secret.clone(),
                 hello: hello.encode_to_vec(),
             },
             out,
@@ -369,11 +371,14 @@ impl PairingJoiner {
 
     /// Handle the host's reply; returns message 3 to send, the result, and the
     /// session on which the host's `PairDecision` will arrive. Do not store
-    /// the peer until [`is_accepted`] is true for that envelope.
+    /// the peer until [`open_decision`] returns the pair secret.
     pub fn read_reply(mut self, msg2: &[u8]) -> Result<(Vec<u8>, PairingResult, Session)> {
         let mut buf = vec![0u8; MAX_NOISE_MSG];
         let n = self.hs.read_message(msg2, &mut buf)?;
-        let host_hello = Hello::decode(&buf[..n])?;
+        let (ciphertext, host_hello) = hybrid::split(&buf[..n], hybrid::CIPHERTEXT_LEN)?;
+        let host_hello = Hello::decode(host_hello)?;
+        let psk = self.kem.finish(Purpose::Pairing, &self.secret, ciphertext)?;
+        self.hs.set_psk(3, psk.as_ref())?;
         let mut out = vec![0u8; MAX_NOISE_MSG];
         let m = self.hs.write_message(&self.hello, &mut out)?;
         out.truncate(m);
@@ -547,5 +552,76 @@ mod tests {
         );
         let (_joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Bob")).unwrap();
         assert!(host.read_first(&m1).is_err());
+    }
+
+    /// A joiner that scanned the invite but uses its bare secret as the PSK,
+    /// with any prologue and message 1 payload.
+    fn custom_joiner(inv: &PairingInvite, prologue: &[u8], payload: &[u8]) -> (snow::HandshakeState, Vec<u8>) {
+        let id = StaticKeypair::generate().unwrap();
+        let mut hs = snow::Builder::new(pattern().unwrap())
+            .local_private_key(id.private_bytes())
+            .unwrap()
+            .remote_public_key(&inv.host_static)
+            .unwrap()
+            .psk(3, &inv.secret)
+            .unwrap()
+            .prologue(prologue)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut out = vec![0u8; MAX_NOISE_MSG];
+        let n = hs.write_message(payload, &mut out).unwrap();
+        out.truncate(n);
+        (hs, out)
+    }
+
+    #[test]
+    fn missing_or_invalid_kem_key_burns_the_invite() {
+        let host_id = StaticKeypair::generate().unwrap();
+        for payload in [vec![], vec![1; 1567], vec![1; 1569], vec![0xff; 1568]] {
+            let (mut host, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+            let (_, m1) = custom_joiner(&inv, PAIR_PROLOGUE, &payload);
+            assert!(matches!(host.read_first(&m1), Err(Error::Malformed(_))));
+            let join_id = StaticKeypair::generate().unwrap();
+            let (_joiner, m1) = PairingJoiner::start(&join_id, &inv, &hello("Bob")).unwrap();
+            assert!(matches!(host.read_first(&m1), Err(Error::State(_))));
+        }
+    }
+
+    #[test]
+    fn version_2_joiner_is_rejected() {
+        let host_id = StaticKeypair::generate().unwrap();
+        let (mut host, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+        let (_, m1) = custom_joiner(&inv, b"pairline-pair-v2", &[]);
+        assert!(matches!(host.read_first(&m1), Err(Error::Noise(_))));
+    }
+
+    /// The ML-KEM secret has to matter: knowing the invite secret alone must
+    /// not be enough to finish.
+    #[test]
+    fn joiner_without_the_kem_secret_fails_at_host() {
+        let host_id = StaticKeypair::generate().unwrap();
+        let (mut host, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &hello("Ann")).unwrap();
+        let kem = EphemeralKem::generate().unwrap();
+        let (mut hs, m1) = custom_joiner(&inv, PAIR_PROLOGUE, kem.public());
+        let m2 = host.read_first(&m1).unwrap();
+        let mut buf = vec![0u8; MAX_NOISE_MSG];
+        hs.read_message(&m2, &mut buf).unwrap();
+        let n = hs.write_message(&hello("Eve").encode_to_vec(), &mut buf).unwrap();
+        assert!(host.read_final(&buf[..n]).is_err());
+    }
+
+    #[test]
+    fn handshake_sizes_match_the_spec() {
+        let host_id = StaticKeypair::generate().unwrap();
+        let join_id = StaticKeypair::generate().unwrap();
+        let h = hello("Ann");
+        let (mut host, inv) = PairingHost::new(&host_id, vec!["10.0.0.2".into()], 4000, &h).unwrap();
+        let (joiner, m1) = PairingJoiner::start(&join_id, &inv, &h).unwrap();
+        assert_eq!(m1.len(), 48 + 1568);
+        let m2 = host.read_first(&m1).unwrap();
+        assert_eq!(m2.len(), 48 + 1568 + h.encoded_len());
+        let (m3, _, _) = joiner.read_reply(&m2).unwrap();
+        assert_eq!(m3.len(), 64 + h.encoded_len());
     }
 }
