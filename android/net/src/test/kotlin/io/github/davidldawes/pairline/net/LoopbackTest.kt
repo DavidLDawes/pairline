@@ -224,10 +224,12 @@ class LoopbackTest {
     fun idleConnectionStaysUp() = test {
         connected { annSide, bobSide ->
             val annEvents = Channel<PeerEvent>(Channel.UNLIMITED)
+            // Stopping one side at the end closes the connection under the other,
+            // so a run may end with an IOException. Ending early fails isActive.
             val runs = listOf(
-                launch { annSide.run(keepAliveMs = 100) { annEvents.send(it) } },
+                launch { runCatching { annSide.run(keepAliveMs = 100) { annEvents.send(it) } } },
                 // Only Ann pings here; Bob's answers alone must keep it alive.
-                launch { bobSide.run {} },
+                launch { runCatching { bobSide.run {} } },
             )
             delay(1_000)
             assertTrue(runs.all { it.isActive })
