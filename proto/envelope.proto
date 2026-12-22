@@ -52,6 +52,7 @@ message FileOffer {
   uint64 size = 3;
   string mime_type = 4;
   bytes blake3_hash = 5;
+  int64 sent_at_ms = 6;   // sender's clock, Unix milliseconds
 }
 
 message FileAccept {

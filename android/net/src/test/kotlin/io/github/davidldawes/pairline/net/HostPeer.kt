@@ -88,6 +88,7 @@ class HostPeer {
                                 when (event) {
                                     is PeerEvent.TextReceived -> note("text from the phone: ${event.body}")
                                     is PeerEvent.Delivered -> note("the phone stored ${event.messageIds.size} text(s)")
+                                    is PeerEvent.File -> note("a file message (not handled here)")
                                 }
                             }
                         } catch (e: IOException) {

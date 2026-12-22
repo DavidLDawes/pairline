@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 package io.github.davidldawes.pairline
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.text.format.Formatter
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import io.github.davidldawes.pairline.data.FileState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -17,6 +27,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -24,6 +35,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -42,6 +54,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -61,6 +75,17 @@ fun ChatScreen(key: String, state: UiState, model: PairlineViewModel, snackbar: 
     }
     val lines by remember(key) { model.messages(key) }.collectAsStateWithLifecycle(emptyList())
     val list = rememberLazyListState()
+    val context = LocalContext.current
+    // Kept by ID: the screen can be recreated while the user picks where to save.
+    var saving by rememberSaveable { mutableStateOf<Long?>(null) }
+    val saveAs = rememberLauncherForActivityResult(SaveAs()) { target ->
+        val line = lines.find { it.id == saving }
+        saving = null
+        if (line != null && target != null) model.saveFile(line, target)
+    }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.sendFile(peer, uri)
+    }
 
     // Seen means on screen with the app in front.
     val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
@@ -86,7 +111,7 @@ fun ChatScreen(key: String, state: UiState, model: PairlineViewModel, snackbar: 
                 actions = { ConnectionMenu(peer, state, model) },
             )
         },
-        bottomBar = { Composer(peer, model) },
+        bottomBar = { Composer(peer, model, attach = { pick.launch(arrayOf("*/*")) }) },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         LazyColumn(
@@ -97,13 +122,22 @@ fun ChatScreen(key: String, state: UiState, model: PairlineViewModel, snackbar: 
             // Bottom: a short chat sits just above the message box.
             verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom),
         ) {
-            items(lines.asReversed(), key = { it.id }) { Bubble(it) }
+            items(lines.asReversed(), key = { it.id }) { line ->
+                Bubble(
+                    line,
+                    open = { if (!open(context, it)) model.noAppToOpen() },
+                    save = {
+                        saving = it.id
+                        saveAs.launch(it.body to it.file!!.mimeType)
+                    },
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun Bubble(line: ChatLine) = Row(
+private fun Bubble(line: ChatLine, open: (ChatLine) -> Unit, save: (ChatLine) -> Unit) = Row(
     Modifier.fillMaxWidth(),
     horizontalArrangement = if (line.mine) Arrangement.End else Arrangement.Start,
 ) {
@@ -113,24 +147,78 @@ private fun Bubble(line: ChatLine) = Row(
         modifier = Modifier.widthIn(max = 300.dp),
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Text(line.body)
-            val status = when {
-                !line.mine -> ""
-                line.delivered -> " · Delivered"
-                else -> " · Waiting"
-            }
-            Text(shortTime(line.sentAtMs, withDate = true) + status, style = MaterialTheme.typography.labelSmall)
+            val file = line.file
+            if (file == null) Text(line.body) else FileDetails(line, file, open, save)
+            Text(shortTime(line.sentAtMs, withDate = true) + status(line), style = MaterialTheme.typography.labelSmall)
         }
     }
 }
 
 @Composable
-private fun Composer(peer: PeerRow, model: PairlineViewModel) = Surface(tonalElevation = 2.dp) {
+private fun FileDetails(line: ChatLine, file: FileLine, open: (ChatLine) -> Unit, save: (ChatLine) -> Unit) {
+    Text(line.body, fontWeight = FontWeight.Medium)
+    Text(Formatter.formatShortFileSize(LocalContext.current, file.size), style = MaterialTheme.typography.bodySmall)
+    file.progress?.let { done ->
+        LinearProgressIndicator(
+            progress = { if (file.size == 0L) 1f else (done.toFloat() / file.size).coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        )
+    }
+    if (file.path != null) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = { open(line) }) { Text("Open") }
+            TextButton(onClick = { save(line) }) { Text("Save") }
+        }
+    }
+}
+
+private fun status(line: ChatLine): String {
+    val file = line.file
+    return when {
+        file?.state == FileState.FAILED -> if (line.mine) " · Not sent: ${file.error}" else " · Failed: ${file.error}"
+        line.mine && line.delivered -> " · Delivered"
+        file?.progress != null -> if (line.mine) " · Sending" else " · Receiving"
+        line.mine -> " · Waiting"
+        file != null && file.state != FileState.DONE -> " · Waiting for the rest"
+        else -> ""
+    }
+}
+
+/** Show a whole file in another app, which may read only that file. False if no app can. */
+private fun open(context: Context, line: ChatLine): Boolean {
+    val file = line.file ?: return true
+    val path = file.path ?: return true
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", path)
+    val intent = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, file.mimeType)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    return try {
+        context.startActivity(intent)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    }
+}
+
+/** Ask where to save a copy, suggesting a file name and type. */
+private class SaveAs : ActivityResultContract<Pair<String, String>, Uri?>() {
+    override fun createIntent(context: Context, input: Pair<String, String>) =
+        Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(input.second)
+            .putExtra(Intent.EXTRA_TITLE, input.first)
+
+    override fun parseResult(resultCode: Int, intent: Intent?): Uri? = intent?.data
+}
+
+@Composable
+private fun Composer(peer: PeerRow, model: PairlineViewModel, attach: () -> Unit) = Surface(tonalElevation = 2.dp) {
     var draft by rememberSaveable(peer.key) { mutableStateOf("") }
     Row(
         Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        IconButton(onClick = attach) { Icon(Icons.Default.Add, contentDescription = "Send a file") }
         OutlinedTextField(
             draft, { draft = it },
             modifier = Modifier.weight(1f),

@@ -190,6 +190,53 @@ the sender sends `Envelope { rekey: {} }` and then rotates its outgoing key
 (Noise `Rekey()`); the receiver rotates its incoming key right after reading
 that envelope.
 
+## Files
+
+A file moves as an offer, then chunks, over an ordinary session. Every file
+message names the file by `offer_id`: 16 bytes, a UUIDv7 picked by the
+sender, which is also the file's message ID. A receiver that gets a file
+message outside these limits treats it as malformed and closes the session:
+
+| Field | Limit |
+|---|---|
+| `offer_id` | exactly 16 bytes |
+| `FileOffer.blake3_hash` | exactly 32 bytes: BLAKE3-256 of the whole file |
+| `FileOffer.name` | 1 to 255 bytes of UTF-8 |
+| `FileOffer.mime_type` | at most 255 bytes |
+| `FileReject.reason` | at most 255 bytes of UTF-8 |
+| `FileChunk.data` | 1 to 61,440 bytes (60 KiB), and `offset + len` fits in a `u64` |
+
+`FileOffer.sent_at_ms` is the sender's clock, as in `Text`.
+
+```
+sender                                    receiver
+FileOffer  ------------------------------>  stores the offer (once per ID)
+           <------------------------------  FileAccept { resume_offset }
+FileChunk { offset = resume_offset } ---->
+FileChunk { offset + len } -------------->  appends each chunk in order
+...
+FileDone   ------------------------------>  checks length and hash, stores the file
+           <------------------------------  Ack { message_ids: [offer_id] }
+```
+
+- **Resuming.** `resume_offset` is how many bytes the receiver already holds.
+  The sender sends chunks from there, in order, then `FileDone`. A sender
+  offers every file not yet acknowledged on each new session, as it resends
+  texts, so a transfer cut short continues from where it stopped.
+- **Out of order.** A chunk whose `offset` isn't the number of bytes held is
+  ignored. If `FileDone` arrives with bytes missing, the receiver sends
+  another `FileAccept` with what it holds.
+- **Done.** The receiver checks the length and the BLAKE3 hash, stores the
+  file, and only then acknowledges `offer_id` with an `Ack`, like a text. An
+  offer for a file it already holds is acknowledged straight away.
+- **Refusing.** `FileReject` carries a reason for the sender's user: not
+  enough space, a damaged file (wrong hash, or more bytes than offered), or a
+  different file offered under an ID already used. The sender stops offering
+  that file. A receiver discards a damaged file.
+- **Names.** The name is for display. A receiver never uses it as a path as
+  given: it removes path separators, control and formatting characters (such
+  as right-to-left overrides) and leading dots first.
+
 ## Versioning
 
 `Hello.protocol_version` is `1`. New protobuf fields must be optional. A
@@ -198,4 +245,7 @@ mismatched builds fail cleanly at the handshake.
 
 History: pairing v2 moved `pair_secret` from a handshake-hash derivation into
 the host's `PairDecision`. Pairing v3 and session v2 added ML-KEM-1024 to the
-PSK. Stored peers and pair secrets from pairing v2 still work.
+PSK. Stored peers and pair secrets from pairing v2 still work. File transfer
+added `FileOffer.sent_at_ms` and began using the file messages, without a
+prologue change: an older build ignores file messages, so a file offered to
+it stays waiting.

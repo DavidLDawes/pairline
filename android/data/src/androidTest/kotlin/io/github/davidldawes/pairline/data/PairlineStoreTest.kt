@@ -136,6 +136,46 @@ class PairlineStoreTest {
     }
 
     @Test
+    fun filesMoveThroughTheirStates() = runBlocking {
+        store.savePeer(bob, secret, "Bob")
+        val hash = ByteArray(32) { 5 }
+
+        // Outgoing: in the outbox until it fails or is delivered.
+        store.queueFile(bob, id(1), "photo.jpg", 1000, "image/jpeg", hash, 1)
+        store.queueFile(bob, id(2), "notes.txt", 10, "text/plain", hash, 2)
+        assertEquals(listOf("photo.jpg", "notes.txt"), store.outbox(bob).first().map { it.body })
+        val photo = store.outgoing(bob, id(1))!!.file!!
+        assertEquals(1000L, photo.size)
+        assertEquals("image/jpeg", photo.mimeType)
+        assertArrayEquals(hash, photo.hash)
+        store.fileFailed(bob, id(1), outgoing = true, reason = "not enough space")
+        store.markDelivered(bob, listOf(id(2)))
+        assertEquals(emptyList<String>(), store.outbox(bob).first().map { it.body })
+        assertEquals("not enough space", store.outgoing(bob, id(1))!!.file!!.error)
+
+        // Incoming: stored once, and a failed one starts again when offered again.
+        val first = store.offeredFile(bob, id(3), "song.mp3", 500, "audio/mpeg", hash, 3)
+        assertEquals(FileState.PENDING, first.file!!.state)
+        store.fileFailed(bob, id(3), outgoing = false, reason = "arrived damaged")
+        val again = store.offeredFile(bob, id(3), "other.mp3", 999, "audio/mpeg", hash, 3)
+        assertEquals("song.mp3", again.body)
+        assertEquals(500L, again.file!!.size)
+        val retried = store.messagesWith(bob, 10).first().single { !it.outgoing }.file!!
+        assertEquals(FileState.PENDING, retried.state)
+        assertNull(retried.error)
+        store.fileArrived(bob, id(3))
+        assertEquals(FileState.DONE, store.messagesWith(bob, 10).first().single { !it.outgoing }.file!!.state)
+
+        val chat = store.conversations().first().single()
+        assertEquals("song.mp3", chat.lastBody)
+        assertTrue(chat.lastFile)
+        // Texts aren't files.
+        store.addReceived(bob, id(4), "hi", 4)
+        assertFalse(store.conversations().first().single().lastFile)
+        assertNull(store.messagesWith(bob, 10).first().last().file)
+    }
+
+    @Test
     fun nothingReadableOnDisk() = runBlocking {
         store.savePeer(ann, secret, "Ann Plaintext")
         store.queue(ann, id(1), "a secret message", 1)

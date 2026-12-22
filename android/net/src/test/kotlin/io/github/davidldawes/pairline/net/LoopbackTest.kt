@@ -7,14 +7,21 @@ import io.github.davidldawes.pairline.core.PeerHello
 import io.github.davidldawes.pairline.core.PeerStore
 import io.github.davidldawes.pairline.core.SessionInitiator
 import io.github.davidldawes.pairline.core.generateIdentity
+import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -262,4 +269,153 @@ class LoopbackTest {
     }
 
     private suspend fun withContextIo(block: () -> Unit) = kotlinx.coroutines.withContext(Dispatchers.IO) { block() }
+
+    // ---------- files ----------
+
+    private class Ledger : FileLedger {
+        val incoming = ConcurrentHashMap<String, StoredIncoming>()
+        val outgoing = ConcurrentHashMap<String, FileOffer>()
+        val failures = Channel<String>(Channel.UNLIMITED)
+
+        override suspend fun offered(peer: ByteArray, offer: FileOffer) =
+            incoming.getOrPut(offer.id.toHex()) { StoredIncoming(offer.size, offer.hash, complete = false) }
+
+        override suspend fun arrived(peer: ByteArray, id: ByteArray) {
+            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.size, s.hash, complete = true) }
+        }
+
+        override suspend fun failed(peer: ByteArray, id: ByteArray, outgoing: Boolean, reason: String) {
+            if (outgoing) this.outgoing.remove(id.toHex())
+            failures.send(reason)
+        }
+
+        override suspend fun outgoing(peer: ByteArray, id: ByteArray) = outgoing[id.toHex()]
+    }
+
+    private class Side(val spool: FileSpool, val ledger: Ledger = Ledger()) {
+        val delivered = Channel<String>(Channel.UNLIMITED)
+        val progress = ConcurrentLinkedQueue<Long>()
+        lateinit var exchange: FileExchange
+    }
+
+    /** Ann and Bob connected, each with a file exchange over their own spool. */
+    private suspend fun CoroutineScope.withFiles(block: suspend (ann: Side, bob: Side) -> Unit) {
+        val dir = Files.createTempDirectory("pairline-files").toFile()
+        val transfers = CoroutineScope(coroutineContext + Job())
+        try {
+            connected { annSide, bobSide ->
+                val ann = Side(FileSpool(File(dir, "ann")))
+                val bob = Side(FileSpool(File(dir, "bob")))
+                val runs = listOf(annSide to ann, bobSide to bob).map { (connection, side) ->
+                    side.exchange = FileExchange(connection, side.spool, side.ledger, transfers) { _, bytes ->
+                        bytes?.let(side.progress::add)
+                    }
+                    launch {
+                        runCatching {
+                            connection.run { event ->
+                                when (event) {
+                                    is PeerEvent.File -> side.exchange.handle(event)
+                                    is PeerEvent.Delivered -> event.messageIds.forEach { side.delivered.send(it.toHex()) }
+                                    is PeerEvent.TextReceived -> Unit
+                                }
+                            }
+                        }
+                    }
+                }
+                block(ann, bob)
+                runs.forEach { it.cancelAndJoin() }
+            }
+        } finally {
+            transfers.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    /** Bob's copy of [bytes], ready to offer. */
+    private fun Side.prepare(bytes: ByteArray, name: String = "notes.bin"): FileOffer {
+        val id = newMessageId(1)
+        val (size, hash) = spool.import(ByteArrayInputStream(bytes), id, name)
+        return FileOffer(id, name, size, "application/octet-stream", hash, sentAtMs = 1).also {
+            ledger.outgoing[id.toHex()] = it
+        }
+    }
+
+    private val bytes = ByteArray(150_000).also(Random(7)::nextBytes)
+
+    @Test
+    fun fileArrivesWholeAndIsAcknowledged() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(bytes)
+            bob.exchange.offer(offer)
+            assertEquals(offer.id.toHex(), bob.delivered.receive())
+            assertArrayEquals(bytes, ann.spool.received(offer.id, offer.name).readBytes())
+            assertTrue(ann.ledger.incoming.getValue(offer.id.toHex()).complete)
+            assertEquals(bytes.size.toLong(), bob.progress.max())
+        }
+    }
+
+    @Test
+    fun transferResumesFromWhatArrived() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(bytes)
+            ann.spool.partial(offer.id).apply { parentFile!!.mkdirs() }.writeBytes(bytes.copyOf(70_000))
+            bob.exchange.offer(offer)
+            assertEquals(offer.id.toHex(), bob.delivered.receive())
+            assertArrayEquals(bytes, ann.spool.received(offer.id, offer.name).readBytes())
+            // Bob sent only what was missing.
+            assertEquals(70_000L + FileSpool.CHUNK, bob.progress.min())
+        }
+    }
+
+    @Test
+    fun damagedFileIsRefusedAndNotKept() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(bytes)
+            ann.spool.partial(offer.id).apply { parentFile!!.mkdirs() }.writeBytes(ByteArray(70_000))
+            bob.exchange.offer(offer)
+            assertEquals("the file arrived damaged", bob.ledger.failures.receive())
+            assertEquals("arrived damaged", ann.ledger.failures.receive())
+            assertFalse(ann.spool.partial(offer.id).exists())
+            assertFalse(ann.spool.received(offer.id, offer.name).exists())
+            assertNull(bob.ledger.outgoing[offer.id.toHex()])
+        }
+    }
+
+    @Test
+    fun fileAlreadyReceivedIsOnlyAcknowledged() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(bytes)
+            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.size, offer.hash, complete = true)
+            bob.exchange.offer(offer)
+            assertEquals(offer.id.toHex(), bob.delivered.receive())
+            assertTrue(bob.progress.isEmpty())
+        }
+    }
+
+    @Test
+    fun emptyFileArrives() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(ByteArray(0), "empty.txt")
+            bob.exchange.offer(offer)
+            assertEquals(offer.id.toHex(), bob.delivered.receive())
+            assertEquals(0L, ann.spool.received(offer.id, offer.name).length())
+        }
+    }
+
+    @Test
+    fun fileNamesAreMadeSafe() {
+        assertEquals("_.._etc_passwd", safeFileName("../../etc/passwd"))
+        assertEquals("C__Windows_x.ini", safeFileName("C:\\Windows\\x.ini"))
+        assertEquals("photo.jpg", safeFileName(".photo.jpg"))
+        // A right-to-left override would show this as "evilexe.jpg".
+        assertEquals("evilgpj.exe", safeFileName("evil\u202Egpj.exe"))
+        assertEquals("ab.txt", safeFileName("a\nb.txt"))
+        assertEquals("file", safeFileName(" .. "))
+        val long = safeFileName("x".repeat(300) + ".jpeg")
+        assertTrue(long.endsWith(".jpeg"))
+        assertTrue(long.encodeToByteArray().size <= 200)
+        val emoji = safeFileName("\uD83D\uDE00".repeat(100) + ".png")
+        assertTrue(emoji.encodeToByteArray().size <= 200)
+        assertFalse(emoji.removeSuffix(".png").last().isHighSurrogate())
+    }
 }

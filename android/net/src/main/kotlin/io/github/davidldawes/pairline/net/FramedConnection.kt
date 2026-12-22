@@ -24,7 +24,8 @@ class FramedConnection(private val socket: Socket) : Closeable {
     private val input = socket.getInputStream()
     private val output = socket.getOutputStream()
     private val decoder = FrameDecoder()
-    private val buffer = ByteArray(16 * 1024)
+    // About one full frame per read: each read is a call into the Rust decoder.
+    private val buffer = ByteArray(64 * 1024)
 
     suspend fun send(payload: ByteArray) {
         blockingIo(socket) {
