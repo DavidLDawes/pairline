@@ -15,6 +15,7 @@
 //! - `hybrid`: the ML-KEM-1024 secret both handshakes mix into their PSK.
 //! - [`proto`]: generated wire messages (`proto/envelope.proto`).
 
+pub mod discovery;
 pub mod error;
 pub mod framing;
 mod hybrid;

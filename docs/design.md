@@ -102,7 +102,7 @@ Unpairing deletes the peer row and its pair secret on this phone and sends an `U
 
 Paired phones find each other with DNS-SD and open a fresh Noise session every time they connect, so each session has its own ephemeral keys.
 
-**Discovery.** While the app is open, each phone registers `_pairline._tcp` with a random instance name (`pairline-<8 random hex>`). The TXT record holds `v=1` and `t=<tags>`. For each paired peer, `tag = first 8 bytes of BLAKE2s-keyed(pair_secret, "discovery" || sender device ID || window)`, where `window = floor(unix_time / 600)` as a big-endian `u64`. A phone publishes one tag per paired peer, up to the TXT size limit. Peers recognise each other by tag; anyone else sees random strings that change every 10 minutes. On a match, the phone with the lower device ID connects, which avoids duplicate connections.
+**Discovery.** While the app is open, each phone registers `_pairline._tcp` with a random instance name (`pairline-<8 random hex>`). The TXT record holds `v=1` and the tags (`t=`, then `t2=` and so on when one string is full; see protocol.md). For each paired peer, `tag = first 8 bytes of BLAKE2s-keyed(pair_secret, "discovery" || sender device ID || window)`, where `window = floor(unix_time / 600)` as a big-endian `u64`. A phone publishes one tag per paired peer, up to the TXT size limit. Peers recognise each other by tag; anyone else sees random strings that change every 10 minutes. On a match, the phone with the lower device ID connects, which avoids duplicate connections.
 
 - **Tags differ by direction.** The sender's device ID is in the input, so two paired phones never publish the same tag. Without it, an observer could link any two phones showing a matching tag and learn who is paired with whom.
 - **Clock skew.** A receiver accepts tags for the previous, current and next window, so phone clocks may differ by up to 10 minutes.
@@ -324,7 +324,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 2. UniFFI bindings and a bare Android app that connects two emulators by typed IP. *(Bindings done; done: two emulators pair, connect by typed IP and chat.)*
 3. Keystore wrapping, SQLCipher, peer table. *(Done.)*
 4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Done and checked between two emulators with a simulated camera; not yet on real phones.)*
-5. NSD discovery with rotating tags; `IKpsk2` reconnects.
+5. NSD discovery with rotating tags; `IKpsk2` reconnects. *(Done: checked between a real phone and a computer standing in for a second phone, including a tag rotation; not yet between two phones. Wire details are in protocol.md.)*
 6. Messaging UI, outbox and acks. *(Outbox and acks done.)*
 7. File transfer with resume.
 8. Hotspot fallback, foreground service.

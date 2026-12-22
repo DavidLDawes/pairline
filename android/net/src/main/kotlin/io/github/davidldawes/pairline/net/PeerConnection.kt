@@ -43,6 +43,8 @@ class PeerConnection private constructor(
     private val connection: FramedConnection,
     private val session: SecureSession,
     private var first: Incoming?,
+    /** This phone opened the connection, rather than the peer. */
+    val outgoing: Boolean,
 ) : Closeable {
     val peerStatic: ByteArray = session.peerStatic()
     val peerHello: PeerHello = session.peerHello()
@@ -117,6 +119,28 @@ class PeerConnection private constructor(
         /** Longest text in UTF-8, leaving room for the envelope in one Noise message. */
         const val MAX_TEXT_BYTES = 60 * 1024
 
+        /**
+         * Connect to a paired peer, trying [endpoints] in order. Throws the
+         * last failure if none works.
+         */
+        suspend fun open(
+            endpoints: List<Endpoint>,
+            device: LocalDevice,
+            peerStatic: ByteArray,
+            pairSecret: ByteArray,
+        ): PeerConnection {
+            require(endpoints.isNotEmpty()) { "no address to try" }
+            var failure: Exception? = null
+            for (endpoint in endpoints) {
+                try {
+                    return open(endpoint, device, peerStatic, pairSecret)
+                } catch (e: IOException) {
+                    failure = e
+                }
+            }
+            throw failure!!
+        }
+
         /** Connect to a paired peer at a known address. */
         suspend fun open(
             endpoint: Endpoint,
@@ -132,7 +156,7 @@ class PeerConnection private constructor(
                     // The responder treats us as connected only once a
                     // transport message arrives, so send one straight away.
                     connection.send(session.sealPing(0u))
-                    PeerConnection(connection, session, first = null)
+                    PeerConnection(connection, session, first = null, outgoing = true)
                 }
             }
         }
@@ -150,7 +174,7 @@ class PeerConnection private constructor(
             val accepted = device.withIdentity { acceptSession(it, hello, device.hello, peers) }
             connection.send(accepted.reply)
             val first = openMessage(accepted.session, connection.receive())
-            PeerConnection(connection, accepted.session, first)
+            PeerConnection(connection, accepted.session, first, outgoing = false)
         }
 
         private suspend fun openMessage(session: SecureSession, ciphertext: ByteArray): Incoming =

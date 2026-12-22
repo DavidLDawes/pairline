@@ -21,6 +21,10 @@ android {
             // Unit tests run against the real core: the host build that
             // :core-bindings makes for UniFFI.
             it.systemProperty("jna.library.path", rootDir.resolve("../core/target/debug").canonicalPath)
+            // HostPeer, a manual test against a real phone, runs only when given a directory.
+            for (name in listOf("hostPeer", "hostPeerMode", "hostPeerSeconds", "hostPeerAddress")) {
+                providers.gradleProperty(name).orNull?.let { value -> it.systemProperty("pairline.$name", value) }
+            }
         }
     }
 }
@@ -31,4 +35,6 @@ dependencies {
     testImplementation(libs.junit)
     // The desktop jar: the Android AAR has no native code for the host.
     testImplementation(libs.jna)
+    // Only for HostPeer: DNS-SD on the computer, standing in for a phone.
+    testImplementation(libs.jmdns)
 }

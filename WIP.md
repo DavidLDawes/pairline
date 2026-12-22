@@ -5,28 +5,32 @@ status; this file tracks only what is left from that session. Steps are in the
 recommended order. PR #5 is merged, and the local build and the app's first run
 are checked (results are in `CLAUDE.md`).
 
-## 1. Next feature: finding paired phones automatically
+## 1. Next feature: the messaging screen
 
-Two emulators now pair by QR code, connect by typed IP, and keep their texts in
-an encrypted database (see `CLAUDE.md`). Next in the phase 1 build order is NSD
-discovery with rotating tags, so nobody has to type an address. The outbox
-already sends waiting texts as soon as a connection opens.
+Paired phones now find each other on Wi-Fi and connect by themselves (see
+`CLAUDE.md`, "Discovery"). The typed address stays as a fallback. Next in the
+phase 1 build order is a proper messaging screen, then file transfer with
+resume, the hotspot fallback and a foreground service.
 
 ## 2. Smaller follow-ups
 
 - Bind sockets to the Wi-Fi `Network`, as the design asks, so a typed address
   can't be tried over mobile data.
+- Test discovery between two real phones, with the higher-ID phone connecting
+  first, and on Android 13 or older, which resolves with the old
+  `resolveService` API.
 - There is no way to unpair a phone in the app yet.
 - `./gradlew lint` fails with `NewApi` errors in `core-bindings`: the generated
   bindings call `Reference.reachabilityFence` (API 28) and `Cleaner` (API 33),
   but minSdk is 26. Run the app on an API 26 emulator to see whether it really
   breaks there, then fix or baseline them and add that module's lint to CI. CI
-  already lints `app` and `data`.
+  already lints `app`, `data` and `net`.
 - The `data` tests need a device, so CI doesn't run them. Consider an emulator
   job.
 - Run the new `session_payloads` fuzz target; it has only been compiled so far.
-- Scan a pairing code between two real phones, over real Wi-Fi, in good and bad
-  light. Only the emulator's simulated camera has been tried.
+- Scan a pairing code with a real phone's camera, between two real phones, in
+  good and bad light. So far a real phone has only shown a code, to an emulator
+  scanning through a PC webcam.
 - Check hybrid handshake speed and app size on a real phone.
 - Add the official Noise test vectors, and an interop test against a second
   Noise implementation (for example Go `flynn/noise`).

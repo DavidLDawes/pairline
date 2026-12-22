@@ -135,8 +135,45 @@ after the first valid transport message, and does not drop an existing
 session for that peer before then. So the initiator sends a `Ping` as soon as
 it has read message 2.
 
-Discovery (DNS-SD service `_pairline._tcp`, rotating TXT tags) is specified
-in the design document and not yet implemented here.
+## Discovery
+
+Paired phones find each other on the local network with DNS-SD (mDNS). Each
+phone registers service type `_pairline._tcp` on its session port, under an
+instance name `pairline-<8 random lowercase hex digits>`.
+
+The TXT record holds:
+
+| Key | Value |
+| --- | --- |
+| `v` | `1` |
+| `t`, `t2`, … `t5` | Tags in lowercase hex, 16 digits each, concatenated; at most 15 per key |
+
+There is one tag per paired peer, so at most 75 peers get a tag (the oldest
+pairings first). For the peer that shares `pair_secret` with the sender:
+
+```
+window = floor(unix_seconds / 600)
+tag    = first 8 bytes of BLAKE2s-256(key = pair_secret,
+             "discovery" || device_id(sender) || window as big-endian u64)
+```
+
+`device_id` is the first 16 bytes of BLAKE2s-256 of the sender's static public
+key. Because the sender is in the input, the two phones of a pair publish
+different tags.
+
+A phone re-registers under a new name with new tags at the start of every
+window and whenever its list of peers changes. A receiver ignores adverts whose
+`v` isn't `1` and skips any `t` value that isn't whole lowercase hex tags. It
+accepts a peer's tags for the previous, current and next window, so clocks may
+differ by up to 10 minutes.
+
+On a match, the phone with the lower device ID (compared as unsigned bytes)
+connects at once, trying IPv4 addresses first and then IPv6 ones that aren't
+link-local. The other phone waits 5 seconds and connects only if no session
+has started, because mDNS sometimes works in one direction only. Failed
+attempts are retried after 2, 4, 8, … seconds, at most 60, while the advert is
+still seen. If both phones connect at once, both keep the connection the
+lower-ID phone opened.
 
 ## Transport
 

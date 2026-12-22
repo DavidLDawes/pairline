@@ -48,6 +48,11 @@ internal class MessageEntity(
     val delivered: Boolean = false,
 )
 
+internal class PeerSecretRow(
+    @ColumnInfo(name = "public_key") val publicKey: ByteArray,
+    @ColumnInfo(name = "pair_secret") val pairSecret: ByteArray,
+)
+
 internal class PeerSummary(
     @ColumnInfo(name = "public_key") val publicKey: ByteArray,
     @ColumnInfo(name = "display_name") val displayName: String,
@@ -62,6 +67,9 @@ internal interface PairlineDao {
     // Upsert, not replace: replacing would delete the row, and its messages.
     @Upsert
     suspend fun savePeer(peer: PeerEntity)
+
+    @Query("SELECT public_key, pair_secret FROM peers ORDER BY rowid")
+    suspend fun peerSecrets(): List<PeerSecretRow>
 
     @Query("SELECT pair_secret FROM peers WHERE public_key = :publicKey")
     suspend fun pairSecret(publicKey: ByteArray): ByteArray?
