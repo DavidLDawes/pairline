@@ -154,6 +154,8 @@ class PairlineStoreTest {
         assertEquals("not enough space", store.outgoing(bob, id(1))!!.file!!.error)
 
         // Incoming: stored once, and a failed one starts again when offered again.
+        store.setAutoAcceptFiles(bob, true)
+        assertTrue(store.conversations().first().single().autoAcceptFiles)
         val first = store.offeredFile(bob, id(3), "song.mp3", 500, "audio/mpeg", hash, 3)
         assertEquals(FileState.PENDING, first.file!!.state)
         store.fileFailed(bob, id(3), outgoing = false, reason = "arrived damaged")
@@ -166,13 +168,37 @@ class PairlineStoreTest {
         store.fileArrived(bob, id(3))
         assertEquals(FileState.DONE, store.messagesWith(bob, 10).first().single { !it.outgoing }.file!!.state)
 
+        // Without auto-accept, a file awaits the user's answer, given once.
+        store.setAutoAcceptFiles(bob, false)
+        assertEquals(FileState.AWAITING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5).file!!.state)
+        assertEquals(FileState.AWAITING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5).file!!.state)
+        assertTrue(store.decideFile(bob, id(5), accept = true))
+        assertFalse(store.decideFile(bob, id(5), accept = false))
+        assertEquals(FileState.PENDING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5).file!!.state)
+        store.offeredFile(bob, id(6), "b.pdf", 9, "application/pdf", hash, 6)
+        assertTrue(store.decideFile(bob, id(6), accept = false))
+        val declined = store.offeredFile(bob, id(6), "b.pdf", 9, "application/pdf", hash, 6).file!!
+        assertEquals(FileState.DECLINED, declined.state)
+        assertEquals("declined", declined.error)
+        assertTrue(store.addReceived(bob, id(7), "after", 7))
+        assertFalse(store.addReceived(bob, id(7), "after", 7))
+        assertEquals("b.pdf", store.incoming(bob, id(6))!!.body)
+        assertNull(store.incoming(bob, id(1)))
+        store.addReceived(bob, id(8), "the files", 8)
+        // Pairing again keeps the setting.
+        store.setAutoAcceptFiles(bob, true)
+        store.savePeer(bob, secret, "Bob")
+        assertTrue(store.conversations().first().single().autoAcceptFiles)
+        store.offeredFile(bob, id(9), "c.mp3", 9, "audio/mpeg", hash, 9)
+        store.addReceived(bob, id(10), "last", 10)
+
         val chat = store.conversations().first().single()
-        assertEquals("song.mp3", chat.lastBody)
-        assertTrue(chat.lastFile)
-        // Texts aren't files.
-        store.addReceived(bob, id(4), "hi", 4)
-        assertFalse(store.conversations().first().single().lastFile)
-        assertNull(store.messagesWith(bob, 10).first().last().file)
+        assertEquals("last", chat.lastBody)
+        assertFalse(chat.lastFile)
+        val song = store.messagesWith(bob, 20).first().single { it.body == "song.mp3" }
+        assertEquals("song.mp3", song.body)
+        assertTrue(song.file != null)
+        assertNull(store.messagesWith(bob, 20).first().last().file)
     }
 
     @Test

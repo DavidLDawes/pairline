@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -46,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,7 +68,7 @@ import androidx.lifecycle.compose.currentStateAsState
 /** One conversation. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(key: String, state: UiState, model: PairlineViewModel, snackbar: SnackbarHostState, back: () -> Unit) {
+fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: SnackbarHostState, back: () -> Unit) {
     val peer = state.peers.find { it.key == key }
     if (peer == null) {
         // Unpaired, or the list hasn't loaded yet after a restart.
@@ -89,6 +91,10 @@ fun ChatScreen(key: String, state: UiState, model: PairlineViewModel, snackbar: 
 
     // Seen means on screen with the app in front.
     val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+    DisposableEffect(key, resumed) {
+        if (resumed) model.chatOpened(key)
+        onDispose { model.chatClosed(key) }
+    }
     val newestIncoming = lines.lastOrNull { !it.mine }?.id
     LaunchedEffect(newestIncoming, resumed) {
         if (resumed && newestIncoming != null) model.markRead(key, newestIncoming)
@@ -125,6 +131,7 @@ fun ChatScreen(key: String, state: UiState, model: PairlineViewModel, snackbar: 
             items(lines.asReversed(), key = { it.id }) { line ->
                 Bubble(
                     line,
+                    decide = { it, accept -> model.decideFile(peer, it, accept) },
                     open = { if (!open(context, it)) model.noAppToOpen() },
                     save = {
                         saving = it.id
@@ -137,7 +144,12 @@ fun ChatScreen(key: String, state: UiState, model: PairlineViewModel, snackbar: 
 }
 
 @Composable
-private fun Bubble(line: ChatLine, open: (ChatLine) -> Unit, save: (ChatLine) -> Unit) = Row(
+private fun Bubble(
+    line: ChatLine,
+    decide: (ChatLine, Boolean) -> Unit,
+    open: (ChatLine) -> Unit,
+    save: (ChatLine) -> Unit,
+) = Row(
     Modifier.fillMaxWidth(),
     horizontalArrangement = if (line.mine) Arrangement.End else Arrangement.Start,
 ) {
@@ -148,14 +160,20 @@ private fun Bubble(line: ChatLine, open: (ChatLine) -> Unit, save: (ChatLine) ->
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             val file = line.file
-            if (file == null) Text(line.body) else FileDetails(line, file, open, save)
+            if (file == null) Text(line.body) else FileDetails(line, file, decide, open, save)
             Text(shortTime(line.sentAtMs, withDate = true) + status(line), style = MaterialTheme.typography.labelSmall)
         }
     }
 }
 
 @Composable
-private fun FileDetails(line: ChatLine, file: FileLine, open: (ChatLine) -> Unit, save: (ChatLine) -> Unit) {
+private fun FileDetails(
+    line: ChatLine,
+    file: FileLine,
+    decide: (ChatLine, Boolean) -> Unit,
+    open: (ChatLine) -> Unit,
+    save: (ChatLine) -> Unit,
+) {
     Text(line.body, fontWeight = FontWeight.Medium)
     Text(Formatter.formatShortFileSize(LocalContext.current, file.size), style = MaterialTheme.typography.bodySmall)
     file.progress?.let { done ->
@@ -164,7 +182,12 @@ private fun FileDetails(line: ChatLine, file: FileLine, open: (ChatLine) -> Unit
             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
         )
     }
-    if (file.path != null) {
+    if (file.state == FileState.AWAITING) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = { decide(line, true) }) { Text("Accept") }
+            TextButton(onClick = { decide(line, false) }) { Text("Decline") }
+        }
+    } else if (file.path != null) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onClick = { open(line) }) { Text("Open") }
             TextButton(onClick = { save(line) }) { Text("Save") }
@@ -176,6 +199,8 @@ private fun status(line: ChatLine): String {
     val file = line.file
     return when {
         file?.state == FileState.FAILED -> if (line.mine) " · Not sent: ${file.error}" else " · Failed: ${file.error}"
+        file?.state == FileState.AWAITING -> " · Accept this file?"
+        file?.state == FileState.DECLINED -> " · Declined"
         line.mine && line.delivered -> " · Delivered"
         file?.progress != null -> if (line.mine) " · Sending" else " · Receiving"
         line.mine -> " · Waiting"
@@ -212,7 +237,7 @@ private class SaveAs : ActivityResultContract<Pair<String, String>, Uri?>() {
 }
 
 @Composable
-private fun Composer(peer: PeerRow, model: PairlineViewModel, attach: () -> Unit) = Surface(tonalElevation = 2.dp) {
+private fun Composer(peer: PeerRow, model: Messenger, attach: () -> Unit) = Surface(tonalElevation = 2.dp) {
     var draft by rememberSaveable(peer.key) { mutableStateOf("") }
     Row(
         Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(8.dp),
@@ -232,11 +257,19 @@ private fun Composer(peer: PeerRow, model: PairlineViewModel, attach: () -> Unit
 }
 
 @Composable
-private fun ConnectionMenu(peer: PeerRow, state: UiState, model: PairlineViewModel) {
+private fun ConnectionMenu(peer: PeerRow, state: UiState, model: Messenger) {
     var open by remember { mutableStateOf(false) }
     var askAddress by remember { mutableStateOf(false) }
     IconButton(onClick = { open = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More") }
     DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenuItem(
+            text = { Text("Auto-accept files") },
+            trailingIcon = { Checkbox(checked = peer.autoAcceptFiles, onCheckedChange = null) },
+            onClick = {
+                open = false
+                model.setAutoAcceptFiles(peer, !peer.autoAcceptFiles)
+            },
+        )
         if (peer.key in state.connected) {
             DropdownMenuItem(text = { Text("Disconnect") }, onClick = { open = false; model.disconnect(peer) })
         } else {

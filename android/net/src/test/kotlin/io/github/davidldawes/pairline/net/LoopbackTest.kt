@@ -276,12 +276,17 @@ class LoopbackTest {
         val incoming = ConcurrentHashMap<String, StoredIncoming>()
         val outgoing = ConcurrentHashMap<String, FileOffer>()
         val failures = Channel<String>(Channel.UNLIMITED)
+        val offers = Channel<String>(Channel.UNLIMITED)
+
+        /** Status for new offers. */
+        var newOffers = OfferStatus.ACCEPTED
 
         override suspend fun offered(peer: ByteArray, offer: FileOffer) =
-            incoming.getOrPut(offer.id.toHex()) { StoredIncoming(offer.size, offer.hash, complete = false) }
+            incoming.getOrPut(offer.id.toHex()) { StoredIncoming(offer.size, offer.hash, newOffers) }
+                .also { offers.send(offer.id.toHex()) }
 
         override suspend fun arrived(peer: ByteArray, id: ByteArray) {
-            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.size, s.hash, complete = true) }
+            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.size, s.hash, OfferStatus.COMPLETE) }
         }
 
         override suspend fun failed(peer: ByteArray, id: ByteArray, outgoing: Boolean, reason: String) {
@@ -349,7 +354,7 @@ class LoopbackTest {
             bob.exchange.offer(offer)
             assertEquals(offer.id.toHex(), bob.delivered.receive())
             assertArrayEquals(bytes, ann.spool.received(offer.id, offer.name).readBytes())
-            assertTrue(ann.ledger.incoming.getValue(offer.id.toHex()).complete)
+            assertEquals(OfferStatus.COMPLETE, ann.ledger.incoming.getValue(offer.id.toHex()).status)
             assertEquals(bytes.size.toLong(), bob.progress.max())
         }
     }
@@ -385,9 +390,42 @@ class LoopbackTest {
     fun fileAlreadyReceivedIsOnlyAcknowledged() = test {
         withFiles { ann, bob ->
             val offer = bob.prepare(bytes)
-            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.size, offer.hash, complete = true)
+            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.size, offer.hash, OfferStatus.COMPLETE)
             bob.exchange.offer(offer)
             assertEquals(offer.id.toHex(), bob.delivered.receive())
+            assertTrue(bob.progress.isEmpty())
+        }
+    }
+
+    @Test
+    fun fileWaitsForTheUsersAnswer() = test {
+        withFiles { ann, bob ->
+            ann.ledger.newOffers = OfferStatus.AWAITING
+            val wanted = bob.prepare(bytes, "wanted.bin")
+            val unwanted = bob.prepare(bytes, "unwanted.bin")
+            bob.exchange.offer(wanted)
+            bob.exchange.offer(unwanted)
+            assertEquals(wanted.id.toHex(), ann.ledger.offers.receive())
+            assertEquals(unwanted.id.toHex(), ann.ledger.offers.receive())
+            // Nothing moves until Ann answers.
+            delay(300)
+            assertTrue(bob.progress.isEmpty())
+            ann.exchange.declined(unwanted.id)
+            assertEquals("declined", bob.ledger.failures.receive())
+            ann.exchange.approved(wanted.id)
+            assertEquals(wanted.id.toHex(), bob.delivered.receive())
+            assertArrayEquals(bytes, ann.spool.received(wanted.id, wanted.name).readBytes())
+            assertFalse(ann.spool.received(unwanted.id, unwanted.name).exists())
+        }
+    }
+
+    @Test
+    fun declinedFileStaysDeclined() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(bytes)
+            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.size, offer.hash, OfferStatus.DECLINED)
+            bob.exchange.offer(offer)
+            assertEquals("declined", bob.ledger.failures.receive())
             assertTrue(bob.progress.isEmpty())
         }
     }

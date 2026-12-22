@@ -229,10 +229,16 @@ FileDone   ------------------------------>  checks length and hash, stores the f
 - **Done.** The receiver checks the length and the BLAKE3 hash, stores the
   file, and only then acknowledges `offer_id` with an `Ack`, like a text. An
   offer for a file it already holds is acknowledged straight away.
+- **Waiting for the user.** A receiver may leave an offer unanswered while
+  its user decides (files from that peer aren't auto-accepted). Nothing is
+  sent until then. If the session ends first, the sender offers the file
+  again on the next one, and the receiver answers from what its user chose.
 - **Refusing.** `FileReject` carries a reason for the sender's user: not
-  enough space, a damaged file (wrong hash, or more bytes than offered), or a
-  different file offered under an ID already used. The sender stops offering
-  that file. A receiver discards a damaged file.
+  enough space, a damaged file (wrong hash, or more bytes than offered), a
+  different file offered under an ID already used, or `declined` when the
+  receiving user said no. The sender stops offering that file. A receiver
+  discards a damaged file. A declined file is declined again if offered
+  again.
 - **Names.** The name is for display. A receiver never uses it as a path as
   given: it removes path separators, control and formatting characters (such
   as right-to-left overrides) and leading dots first.

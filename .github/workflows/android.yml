@@ -32,6 +32,20 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
+      # Gradle plugins sometimes fail to download (twice so far: "Plugin ...
+      # was not found in any of the following sources"), and a re-run has
+      # always fixed it. Resolving them first, with retries, keeps that from
+      # failing the build.
+      - name: Resolve Gradle plugins
+        working-directory: android
+        run: |
+          for attempt in 1 2 3; do
+            ./gradlew --no-daemon help --quiet && exit 0
+            echo "Attempt $attempt to resolve Gradle plugins failed; retrying in 30 s"
+            sleep 30
+          done
+          exit 1
+
       # The NDK version is pinned in android/gradle/libs.versions.toml; the
       # build points cargo-ndk at it, installing it if the runner lacks it.
       # The net tests run on the host, over real sockets and the real core.

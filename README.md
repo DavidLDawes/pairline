@@ -16,7 +16,9 @@ Internet connections, calls and optional offline delivery come in later phases.
 > on the same Wi-Fi find each other and connect by themselves (tested with one
 > real phone). Chats have their own screens, with unread counts and delivery
 > marks, and files of any size can be sent, resuming after a dropped
-> connection. Not ready for real use, and not
+> connection; each paired phone has an auto-accept setting for files, off by
+> default. Connections stay up with the app in the background, and new texts
+> and files raise notifications. Not ready for real use, and not
 > yet security-reviewed.
 
 ## Layout
