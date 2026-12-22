@@ -221,10 +221,16 @@ class LoopbackTest {
 
     @Test
     fun closeSaysWhy() = test {
-        connected { annSide, bobSide ->
-            val ending = async { runCatching { annSide.run {} }.exceptionOrNull() }
-            bobSide.leave(PeerConnection.DISCONNECTED)
-            assertEquals(PeerConnection.DISCONNECTED, (ending.await() as ClosedByPeer).reason)
+        // Ann's text is unread when Bob leaves. Closing with it unread would
+        // reset the connection, and Ann could lose the Close; that doesn't
+        // happen every time, so try several.
+        repeat(20) { i ->
+            connected { annSide, bobSide ->
+                val ending = async { runCatching { annSide.run {} }.exceptionOrNull() }
+                annSide.sendText(newMessageId(i.toLong()), "unread", sentAtMs = 1)
+                bobSide.leave(PeerConnection.DISCONNECTED)
+                assertEquals(PeerConnection.DISCONNECTED, (ending.await() as ClosedByPeer).reason)
+            }
         }
     }
 

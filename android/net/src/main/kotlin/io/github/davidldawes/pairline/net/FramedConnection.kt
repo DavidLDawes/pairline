@@ -46,6 +46,22 @@ class FramedConnection(private val socket: Socket) : Closeable {
         frame
     }
 
+    /**
+     * Stop sending: the peer reads everything sent so far, then the end of
+     * the stream. Receiving goes on.
+     */
+    suspend fun shutdownOutput() = blockingIo(socket) { socket.shutdownOutput() }
+
+    /**
+     * Read and discard until the peer closes. Only while nothing else reads:
+     * closing with unread data makes TCP reset the connection instead of
+     * ending it, and a reset can make the peer drop what it hasn't read yet.
+     */
+    suspend fun drain() = blockingIo(socket) {
+        val scratch = ByteArray(4096)
+        while (input.read(scratch) >= 0) Unit
+    }
+
     /** Safe to call from any thread, any number of times. */
     override fun close() {
         // The decoder is left to its cleaner: a reader may still be using it.

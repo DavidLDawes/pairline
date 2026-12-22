@@ -192,13 +192,18 @@ that envelope.
 
 **Closing on purpose:** a side that ends a session for a reason the other's
 user should know sends `Close { reason }` (at most 255 bytes of UTF-8; longer
-is malformed) and then closes the socket. The one reason so far is
+is malformed), shuts down its sending direction, and waits up to a second for
+the other side to close before closing too. The receiver closes as soon as it
+reads `Close` (or `Unpair`). Closing straight after sending, with the other
+side's messages still unread, makes TCP reset the connection, and a reset can
+discard the `Close` before the other side reads it. The one reason so far is
 `disconnected`: its user tapped Disconnect. It won't reconnect, and answers
 the other phone's connections with the same `Close`, until it stops seeing that
 phone on the network or its user connects. A receiver of `disconnected` stops
 trying to connect on its own until the same happens on its side.
 
-**Unpair:** a side whose user deletes the pairing sends `Unpair {}` and closes.
+**Unpair:** a side whose user deletes the pairing sends `Unpair {}` and closes
+the same way.
 It has already forgotten the peer, so later connections from it fail as from an
 unknown phone. The receiver wipes its copy of the pair secret and stops
 advertising for that peer, but keeps the chat; pairing again (a new QR
