@@ -13,22 +13,16 @@ block phone-to-phone traffic (`docs/design.md`, "Network quirks").
 
 ## 2. Smaller follow-ups
 
-- Bind sockets to the Wi-Fi `Network`, as the design asks, so a typed address
-  can't be tried over mobile data.
 - Test discovery between two real phones, with the higher-ID phone connecting
   first, and on Android 13 or older, which resolves with the old
   `resolveService` API.
-- There is no way to unpair or rename a phone in the app yet; the chat's
-  overflow menu is the natural place.
 - Texts beyond the latest 500 in a chat are stored but not shown; add paging
   if chats get that long.
 - Try the chat screens on the real phone: the keyboard, the back gesture,
   TalkBack and a large font size. Send files between the phone and an
   emulator, and time a large one over real Wi-Fi.
-- A phone whose user tapped Disconnect refuses the other phone's connections
-  until it sees it on the network again or its user connects. The other
-  phone's user gets no message: the connection just closes. Say why.
-- The app has no launcher icon, so notifications show the default robot.
+- Detect a VPN that captures LAN traffic and tell the user (design,
+  "Network quirks").
 - Try the foreground service and notifications on the real phone, including
   a long transfer with the screen off and the lock-screen privacy.
 - Files: a failed send has no Retry yet; files can't be deleted; sent files

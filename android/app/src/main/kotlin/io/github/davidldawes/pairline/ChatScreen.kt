@@ -72,7 +72,7 @@ fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: Snackbar
     val peer = state.peers.find { it.key == key }
     if (peer == null) {
         // Unpaired, or the list hasn't loaded yet after a restart.
-        if (state.peers.isNotEmpty()) LaunchedEffect(Unit) { back() }
+        if (state.peersLoaded) LaunchedEffect(Unit) { back() }
         return
     }
     val lines by remember(key) { model.messages(key) }.collectAsStateWithLifecycle(emptyList())
@@ -114,10 +114,12 @@ fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: Snackbar
                         Text(peerStatus(key, state), style = MaterialTheme.typography.labelMedium)
                     }
                 },
-                actions = { ConnectionMenu(peer, state, model) },
+                actions = { ChatMenu(peer, state, model) },
             )
         },
-        bottomBar = { Composer(peer, model, attach = { pick.launch(arrayOf("*/*")) }) },
+        bottomBar = {
+            if (peer.unpaired) UnpairedNote(peer) else Composer(peer, model, attach = { pick.launch(arrayOf("*/*")) })
+        },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         LazyColumn(
@@ -256,36 +258,102 @@ private fun Composer(peer: PeerRow, model: Messenger, attach: () -> Unit) = Surf
     }
 }
 
+/** In place of the message box once the other phone has unpaired. */
 @Composable
-private fun ConnectionMenu(peer: PeerRow, state: UiState, model: Messenger) {
+private fun UnpairedNote(peer: PeerRow) = Surface(tonalElevation = 2.dp) {
+    Text(
+        "${peer.name} unpaired from this phone. Pair again to keep talking.",
+        Modifier.fillMaxWidth().navigationBarsPadding().padding(16.dp),
+    )
+}
+
+@Composable
+private fun ChatMenu(peer: PeerRow, state: UiState, model: Messenger) {
     var open by remember { mutableStateOf(false) }
     var askAddress by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) }
+    var unpairing by remember { mutableStateOf(false) }
     IconButton(onClick = { open = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More") }
     DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-        DropdownMenuItem(
-            text = { Text("Auto-accept files") },
-            trailingIcon = { Checkbox(checked = peer.autoAcceptFiles, onCheckedChange = null) },
-            onClick = {
-                open = false
-                model.setAutoAcceptFiles(peer, !peer.autoAcceptFiles)
-            },
-        )
-        if (peer.key in state.connected) {
-            DropdownMenuItem(text = { Text("Disconnect") }, onClick = { open = false; model.disconnect(peer) })
+        DropdownMenuItem(text = { Text("Rename…") }, onClick = { open = false; renaming = true })
+        if (peer.unpaired) {
+            DropdownMenuItem(text = { Text("Delete chat…") }, onClick = { open = false; unpairing = true })
         } else {
-            DropdownMenuItem(
-                text = { Text("Connect") },
-                enabled = peer.key in state.nearby && peer.key !in state.connecting,
-                onClick = { open = false; model.connect(peer, "") },
-            )
-            DropdownMenuItem(text = { Text("Connect by address…") }, onClick = { open = false; askAddress = true })
+            ConnectionItems(peer, state, model, close = { open = false }, askAddress = { askAddress = true })
+            DropdownMenuItem(text = { Text("Unpair…") }, onClick = { open = false; unpairing = true })
         }
     }
     if (askAddress) AddressDialog(onDismiss = { askAddress = false }) { address ->
         askAddress = false
         model.connect(peer, address)
     }
+    if (renaming) RenameDialog(peer, onDismiss = { renaming = false }) { name ->
+        renaming = false
+        model.rename(peer, name)
+    }
+    if (unpairing) UnpairDialog(peer, onDismiss = { unpairing = false }) {
+        unpairing = false
+        model.unpair(peer)
+    }
 }
+
+/** Auto-accept and the connection items, for a phone still paired. */
+@Composable
+private fun ConnectionItems(peer: PeerRow, state: UiState, model: Messenger, close: () -> Unit, askAddress: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text("Auto-accept files") },
+        trailingIcon = { Checkbox(checked = peer.autoAcceptFiles, onCheckedChange = null) },
+        onClick = {
+            close()
+            model.setAutoAcceptFiles(peer, !peer.autoAcceptFiles)
+        },
+    )
+    if (peer.key in state.connected) {
+        DropdownMenuItem(text = { Text("Disconnect") }, onClick = { close(); model.disconnect(peer) })
+    } else {
+        DropdownMenuItem(
+            text = { Text("Connect") },
+            enabled = peer.key in state.nearby && peer.key !in state.connecting,
+            onClick = { close(); model.connect(peer, "") },
+        )
+        DropdownMenuItem(text = { Text("Connect by address…") }, onClick = { close(); askAddress() })
+    }
+}
+
+@Composable
+private fun RenameDialog(peer: PeerRow, onDismiss: () -> Unit, onRename: (String) -> Unit) {
+    var name by rememberSaveable { mutableStateOf(peer.plainName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Only on this phone. Leave it empty to use the name the phone gave when you paired.")
+                OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
+            }
+        },
+        confirmButton = { TextButton(onClick = { onRename(name) }) { Text("Rename") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun UnpairDialog(peer: PeerRow, onDismiss: () -> Unit, onConfirm: () -> Unit) = AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(if (peer.unpaired) "Delete this chat?" else "Unpair ${peer.name}?") },
+    text = {
+        Text(
+            if (peer.unpaired) {
+                "This deletes the texts and files from ${peer.name} on this phone."
+            } else {
+                "This deletes the pairing, texts and files on this phone. If ${peer.name} is connected, it is told " +
+                    "and keeps its copy of the chat; otherwise it just can't connect any more. To talk again, pair again."
+            },
+        )
+    },
+    confirmButton = { TextButton(onClick = onConfirm) { Text(if (peer.unpaired) "Delete" else "Unpair") } },
+    dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+)
 
 @Composable
 private fun AddressDialog(onDismiss: () -> Unit, onConnect: (String) -> Unit) {

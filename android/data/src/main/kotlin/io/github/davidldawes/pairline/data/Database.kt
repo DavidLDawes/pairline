@@ -28,6 +28,10 @@ internal class PeerEntity(
     @ColumnInfo(name = "last_read_id", defaultValue = "0") val lastReadId: Long = 0,
     /** Accept files from this peer without asking; added in version 4. */
     @ColumnInfo(name = "auto_accept_files", defaultValue = "0") val autoAcceptFiles: Boolean = false,
+    /** The user's name for this phone, shown instead of [displayName]; added in version 5. */
+    @ColumnInfo(name = "nickname") val nickname: String? = null,
+    /** The other phone deleted the pairing and [pairSecret] is wiped; added in version 5. */
+    @ColumnInfo(name = "unpaired", defaultValue = "0") val unpaired: Boolean = false,
 )
 
 /**
@@ -81,6 +85,7 @@ internal class ConversationRow(
     @ColumnInfo(name = "last_file") val lastFile: Boolean?,
     val unread: Int,
     @ColumnInfo(name = "auto_accept_files") val autoAcceptFiles: Boolean,
+    val unpaired: Boolean,
 )
 
 internal class PeerSummary(
@@ -90,21 +95,22 @@ internal class PeerSummary(
 
 @Dao
 internal interface PairlineDao {
-    /** Without the secrets, which stay in the database until one is needed. */
-    @Query("SELECT public_key, display_name FROM peers ORDER BY rowid")
+    /** Without the secrets, which stay in the database until one is needed. Not the unpaired. */
+    @Query("SELECT public_key, COALESCE(nickname, display_name) AS display_name FROM peers WHERE unpaired = 0 ORDER BY rowid")
     fun peers(): Flow<List<PeerSummary>>
 
     // Not REPLACE, which would delete the row and so its messages, and not
     // @Upsert, which would reset what the user has read.
     @Query(
         "INSERT INTO peers (public_key, pair_secret, display_name) VALUES (:publicKey, :pairSecret, :displayName) " +
-            "ON CONFLICT (public_key) DO UPDATE SET pair_secret = excluded.pair_secret, display_name = excluded.display_name",
+            "ON CONFLICT (public_key) DO UPDATE SET pair_secret = excluded.pair_secret, " +
+            "display_name = excluded.display_name, unpaired = 0",
     )
     suspend fun savePeer(publicKey: ByteArray, pairSecret: ByteArray, displayName: String)
 
     /** Newest conversation first; peers with no texts last, oldest pairing first. */
     @Query(
-        "SELECT p.public_key, p.display_name, p.auto_accept_files, m.body AS last_body, m.outgoing AS last_outgoing, " +
+        "SELECT p.public_key, COALESCE(p.nickname, p.display_name) AS display_name, p.auto_accept_files, p.unpaired, m.body AS last_body, m.outgoing AS last_outgoing, " +
             "m.sent_at_ms AS last_at, m.file_size IS NOT NULL AS last_file, (SELECT COUNT(*) FROM messages u WHERE u.peer_key = p.public_key " +
             "AND u.outgoing = 0 AND u.id > p.last_read_id) AS unread FROM peers p " +
             "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages x WHERE x.peer_key = p.public_key) " +
@@ -118,11 +124,36 @@ internal interface PairlineDao {
     @Query("UPDATE peers SET last_read_id = :upTo WHERE public_key = :peer AND last_read_id < :upTo")
     suspend fun markRead(peer: ByteArray, upTo: Long)
 
-    @Query("SELECT public_key, pair_secret FROM peers ORDER BY rowid")
+    @Query("SELECT public_key, pair_secret FROM peers WHERE unpaired = 0 ORDER BY rowid")
     suspend fun peerSecrets(): List<PeerSecretRow>
 
-    @Query("SELECT pair_secret FROM peers WHERE public_key = :publicKey")
+    @Query("SELECT pair_secret FROM peers WHERE public_key = :publicKey AND unpaired = 0")
     suspend fun pairSecret(publicKey: ByteArray): ByteArray?
+
+    @Query("UPDATE peers SET nickname = :nickname WHERE public_key = :peer")
+    suspend fun setNickname(peer: ByteArray, nickname: String?)
+
+    /** Keep the chat, but nothing that could connect. */
+    @Query("UPDATE peers SET unpaired = 1, pair_secret = zeroblob(32) WHERE public_key = :peer")
+    suspend fun markUnpaired(peer: ByteArray)
+
+    @Query("SELECT message_id FROM messages WHERE peer_key = :peer AND file_size IS NOT NULL")
+    suspend fun fileIds(peer: ByteArray): List<ByteArray>
+
+    @Query("DELETE FROM messages WHERE peer_key = :peer")
+    suspend fun deleteMessages(peer: ByteArray)
+
+    @Query("DELETE FROM peers WHERE public_key = :peer")
+    suspend fun deletePeerRow(peer: ByteArray)
+
+    /** Delete a peer and its texts and files; returns the files' IDs, whose bytes the caller deletes. */
+    @Transaction
+    suspend fun deletePeer(peer: ByteArray): List<ByteArray> {
+        val files = fileIds(peer)
+        deleteMessages(peer)
+        deletePeerRow(peer)
+        return files
+    }
 
     @Query("SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT :limit) ORDER BY id")
     fun latestMessages(limit: Int): Flow<List<MessageEntity>>
@@ -232,11 +263,12 @@ object FileState {
 
 @Database(
     entities = [PeerEntity::class, MessageEntity::class],
-    version = 4,
+    version = 5,
     autoMigrations = [
         AutoMigration(from = 1, to = 2, spec = MarkExistingRead::class),
         AutoMigration(from = 2, to = 3),
         AutoMigration(from = 3, to = 4),
+        AutoMigration(from = 4, to = 5),
     ],
 )
 internal abstract class PairlineDatabase : RoomDatabase() {

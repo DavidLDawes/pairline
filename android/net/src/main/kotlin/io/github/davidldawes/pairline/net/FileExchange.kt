@@ -74,6 +74,12 @@ class FileSpool(private val root: File) {
 
     internal fun partial(id: ByteArray) = File(root, "partial/${id.toHex()}")
 
+    /** Delete whatever is kept of the file [id]: sent, received or partly received. Blocks. */
+    fun delete(id: ByteArray) {
+        val hex = id.toHex()
+        listOf("sent/$hex", "received/$hex", "partial/$hex").forEach { File(root, it).deleteRecursively() }
+    }
+
     /** Bytes free where files go. */
     fun usableSpace(): Long = root.apply { mkdirs() }.usableSpace
 

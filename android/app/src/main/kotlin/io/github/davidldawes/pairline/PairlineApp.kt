@@ -106,6 +106,8 @@ fun BackButton(back: () -> Unit) = IconButton(onClick = back) {
 /** Where a peer stands, in words. */
 fun peerStatus(key: String, state: UiState): String = when (key) {
     in state.connected -> "Connected"
+    in state.peers.filter { it.unpaired }.map { it.key } -> "Unpaired"
+    in state.refusedBy -> "Disconnected by the other phone"
     in state.connecting -> "Connecting…"
     in state.nearby -> "On this network"
     else -> "Not seen on this network"

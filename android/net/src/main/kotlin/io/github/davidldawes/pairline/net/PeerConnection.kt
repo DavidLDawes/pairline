@@ -28,6 +28,16 @@ internal const val HANDSHAKE_TIMEOUT_MS = 10_000L
 private const val KEEP_ALIVE_MS = 30_000L
 private const val KEEP_ALIVE_MISSES = 3
 
+/** How long to try to tell the other phone why before closing anyway. */
+private const val GOODBYE_TIMEOUT_MS = 1_000L
+
+/**
+ * The other phone ended the session on purpose: [reason] is a `Close` reason
+ * such as [PeerConnection.DISCONNECTED], or [PeerConnection.UNPAIRED] when it
+ * deleted the pairing.
+ */
+class ClosedByPeer(val reason: String) : IOException("closed by the other phone ($reason)")
+
 /** What a live connection reports. IDs are the 16-byte message IDs. */
 sealed interface PeerEvent {
     class TextReceived(val messageId: ByteArray, val body: String, val sentAtMs: Long) : PeerEvent
@@ -106,7 +116,8 @@ class PeerConnection private constructor(
             }
             is Incoming.Ack -> onEvent(PeerEvent.Delivered(message.messageIds))
             is Incoming.Ping -> send { it.sealPong(message.nonce) }
-            is Incoming.Close -> throw IOException("closed by the other phone")
+            is Incoming.Close -> throw ClosedByPeer(message.reason)
+            Incoming.Unpair -> throw ClosedByPeer(UNPAIRED)
             is Incoming.FileOffer, is Incoming.FileAccept, is Incoming.FileReject,
             is Incoming.FileChunk, is Incoming.FileDone,
             -> onEvent(PeerEvent.File(message))
@@ -121,7 +132,33 @@ class PeerConnection private constructor(
 
     override fun close() = connection.close()
 
+    /** Close, telling the other phone why: a reason of at most 255 UTF-8 bytes, such as [DISCONNECTED]. */
+    suspend fun leave(reason: String) = sayAndClose { it.sealClose(reason) }
+
+    /** Tell the other phone this one deleted the pairing, then close. */
+    suspend fun unpair() = sayAndClose { it.sealUnpair() }
+
+    /** Closing matters more than being heard: a dead or busy connection still closes, soon. */
+    private suspend fun sayAndClose(seal: (SecureSession) -> ByteArray) {
+        try {
+            withTimeoutOrNull(GOODBYE_TIMEOUT_MS) { send(seal) }
+        } catch (_: IOException) {
+        } finally {
+            close()
+        }
+    }
+
     companion object {
+        /**
+         * `Close` reason: this phone's user disconnected. It won't reconnect, and
+         * refuses connections, until it stops seeing the other phone or its user
+         * connects.
+         */
+        const val DISCONNECTED = "disconnected"
+
+        /** [ClosedByPeer.reason] when the other phone sent `Unpair`; never sent as a `Close` reason. */
+        const val UNPAIRED = "unpaired"
+
         /** Longest text in UTF-8, leaving room for the envelope in one Noise message. */
         const val MAX_TEXT_BYTES = 60 * 1024
 
@@ -134,12 +171,13 @@ class PeerConnection private constructor(
             device: LocalDevice,
             peerStatic: ByteArray,
             pairSecret: ByteArray,
+            binder: SocketBinder = SocketBinder.ANY,
         ): PeerConnection {
             require(endpoints.isNotEmpty()) { "no address to try" }
             var failure: Exception? = null
             for (endpoint in endpoints) {
                 try {
-                    return open(endpoint, device, peerStatic, pairSecret)
+                    return open(endpoint, device, peerStatic, pairSecret, binder)
                 } catch (e: IOException) {
                     failure = e
                 }
@@ -153,8 +191,9 @@ class PeerConnection private constructor(
             device: LocalDevice,
             peerStatic: ByteArray,
             pairSecret: ByteArray,
+            binder: SocketBinder = SocketBinder.ANY,
         ): PeerConnection {
-            val connection = FramedConnection.connect(endpoint)
+            val connection = FramedConnection.connect(endpoint, binder = binder)
             return handshake(connection) {
                 device.withIdentity { SessionInitiator(it, peerStatic, pairSecret, device.hello) }.use { initiator ->
                     connection.send(initiator.firstMessage())

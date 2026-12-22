@@ -83,11 +83,12 @@ suspend fun joinPairing(
     inviteUri: String,
     device: LocalDevice,
     onCandidate: (PairingCandidate) -> Unit,
+    binder: SocketBinder = SocketBinder.ANY,
     save: suspend (NewPeer) -> Unit,
 ): Boolean {
     val invite = parseInvite(inviteUri)
     val endpoints = invite.addrs.filter(Endpoint::isIpLiteral).map { Endpoint(it, invite.port.toInt()) }
-    return connectToAny(endpoints).use { connection ->
+    return connectToAny(endpoints, binder).use { connection ->
         device.withIdentity { PairingJoiner(it, inviteUri, device.hello) }.use { joiner ->
             val candidate = handshake(connection) {
                 connection.send(joiner.firstMessage())
@@ -110,11 +111,11 @@ suspend fun joinPairing(
     }
 }
 
-private suspend fun connectToAny(endpoints: List<Endpoint>): FramedConnection {
+private suspend fun connectToAny(endpoints: List<Endpoint>, binder: SocketBinder): FramedConnection {
     var failure = IOException("the invite has no usable address")
     for (endpoint in endpoints) {
         try {
-            return FramedConnection.connect(endpoint, timeoutMs = 3_000)
+            return FramedConnection.connect(endpoint, timeoutMs = 3_000, binder = binder)
         } catch (e: IOException) {
             failure = e
         }

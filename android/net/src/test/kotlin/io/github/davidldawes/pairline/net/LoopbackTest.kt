@@ -85,7 +85,7 @@ class LoopbackTest {
         val joined = joinPairing(invite.await(), bob.device, {
             assertEquals("Ann", it.hello.displayName)
             joinCode.complete(it.checkCode)
-        }, bob::save)
+        }, save = bob::save)
         return hosting.await() to joined
     }
 
@@ -147,7 +147,7 @@ class LoopbackTest {
         }
         invite.await()
         withContextIo { Socket("127.0.0.1", server.localPort).close() }
-        assertTrue(joinPairing(invite.await(), bob.device, {}, bob::save))
+        assertTrue(joinPairing(invite.await(), bob.device, {}, save = bob::save))
         assertTrue(hosting.await())
     }
 
@@ -217,6 +217,24 @@ class LoopbackTest {
         val bobSide = connectBobToAnn(server.endpoint())
         accepted.receive().use { annSide -> bobSide.use { block(annSide, bobSide) } }
         listening.cancelAndJoin()
+    }
+
+    @Test
+    fun closeSaysWhy() = test {
+        connected { annSide, bobSide ->
+            val ending = async { runCatching { annSide.run {} }.exceptionOrNull() }
+            bobSide.leave(PeerConnection.DISCONNECTED)
+            assertEquals(PeerConnection.DISCONNECTED, (ending.await() as ClosedByPeer).reason)
+        }
+    }
+
+    @Test
+    fun unpairReachesTheOtherPhone() = test {
+        connected { annSide, bobSide ->
+            val ending = async { runCatching { bobSide.run {} }.exceptionOrNull() }
+            annSide.unpair()
+            assertEquals(PeerConnection.UNPAIRED, (ending.await() as ClosedByPeer).reason)
+        }
     }
 
     @Test
@@ -427,6 +445,21 @@ class LoopbackTest {
             bob.exchange.offer(offer)
             assertEquals("declined", bob.ledger.failures.receive())
             assertTrue(bob.progress.isEmpty())
+        }
+    }
+
+    @Test
+    fun deletingAFileLeavesTheOthers() = test {
+        withFiles { ann, bob ->
+            val first = bob.prepare(bytes, "first.bin")
+            val second = bob.prepare(bytes, "second.bin")
+            bob.exchange.offer(first)
+            assertEquals(first.id.toHex(), bob.delivered.receive())
+            ann.spool.delete(first.id)
+            bob.spool.delete(first.id)
+            assertFalse(ann.spool.received(first.id, first.name).exists())
+            assertFalse(bob.spool.sent(first.id, first.name).exists())
+            assertTrue(bob.spool.sent(second.id, second.name).exists())
         }
     }
 
