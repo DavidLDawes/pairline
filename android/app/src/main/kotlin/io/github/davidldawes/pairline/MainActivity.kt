@@ -17,13 +17,12 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 
-/** Phase 1: pair two phones by QR code and connect them by typed address. */
+/** The one activity: Compose screens over [PairlineViewModel]. */
 class MainActivity : ComponentActivity() {
     private val model: PairlineViewModel by viewModels()
     private var lanAllowed by mutableStateOf(false)
@@ -44,12 +43,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    val state by model.state.collectAsState()
-                    HomeScreen(
-                        state, model, lanAllowed,
-                        onAllowLan = { askForLan.launch(LAN_PERMISSION) },
-                        onScan = ::startScan,
-                    )
+                    PairlineApp(model, lanAllowed, onAllowLan = { askForLan.launch(LAN_PERMISSION) }, onScan = ::startScan)
                 }
             }
         }

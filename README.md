@@ -14,7 +14,8 @@ Internet connections, calls and optional offline delivery come in later phases.
 > address and exchange texts, tested between two emulators. Texts are kept in an
 > encrypted database and sent once the other phone is connected. Paired phones
 > on the same Wi-Fi find each other and connect by themselves (tested with one
-> real phone). A proper chat screen comes next. Not ready for real use, and not
+> real phone). Chats have their own screens, with unread counts and delivery
+> marks. File transfer comes next. Not ready for real use, and not
 > yet security-reviewed.
 
 ## Layout

@@ -105,6 +105,37 @@ class PairlineStoreTest {
     }
 
     @Test
+    fun conversationsShowTheNewestTextAndUnreadCount() = runBlocking {
+        store.savePeer(ann, secret, "Ann")
+        store.savePeer(bob, secret, "Bob")
+        assertEquals(listOf("Ann", "Bob"), store.conversations().first().map { it.displayName })
+
+        store.addReceived(bob, id(1), "one", 1)
+        store.addReceived(bob, id(2), "two", 2)
+        store.queue(bob, id(3), "mine", 3)
+        val bobs = store.conversations().first().first()
+        assertEquals("Bob", bobs.displayName)
+        assertEquals("mine", bobs.lastBody)
+        assertTrue(bobs.lastOutgoing)
+        assertEquals(2, bobs.unread)
+
+        val ids = store.messagesWith(bob, 10).first().map { it.id }
+        store.markRead(bob, ids[0])
+        assertEquals(1, store.conversations().first().first().unread)
+        store.markRead(bob, ids[2])
+        // Reading never goes backwards.
+        store.markRead(bob, ids[0])
+        assertEquals(0, store.conversations().first().first().unread)
+
+        // Pairing again keeps what was read.
+        store.savePeer(bob, ByteArray(32) { 8 }, "Bob")
+        assertEquals(0, store.conversations().first().first().unread)
+        assertEquals(listOf("one", "two", "mine"), store.messagesWith(bob, 10).first().map { it.body })
+        assertEquals(listOf("two", "mine"), store.messagesWith(bob, 2).first().map { it.body })
+        assertEquals(emptyList<String>(), store.messagesWith(ann, 10).first().map { it.body })
+    }
+
+    @Test
     fun nothingReadableOnDisk() = runBlocking {
         store.savePeer(ann, secret, "Ann Plaintext")
         store.queue(ann, id(1), "a secret message", 1)

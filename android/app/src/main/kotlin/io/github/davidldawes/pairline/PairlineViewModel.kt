@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,10 +49,22 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** One paired phone. [key] is its public key in hex. */
-data class PeerRow(val key: String, val name: String, val deviceId: String)
+/**
+ * One paired phone and its newest text. [key] is its public key in hex;
+ * [lastAtMs] is when the newest text was sent, by its sender's clock.
+ */
+data class PeerRow(
+    val key: String,
+    val name: String,
+    val deviceId: String,
+    val lastBody: String? = null,
+    val lastMine: Boolean = false,
+    val lastAtMs: Long? = null,
+    val unread: Int = 0,
+)
 
-data class ChatLine(val id: Long, val body: String, val mine: Boolean, val delivered: Boolean)
+/** One text. [id] rises in the order texts were stored on this phone. */
+data class ChatLine(val id: Long, val body: String, val mine: Boolean, val delivered: Boolean, val sentAtMs: Long)
 
 sealed interface PairingState {
     data object Idle : PairingState
@@ -75,14 +88,16 @@ data class UiState(
     val lanAddresses: List<String> = emptyList(),
     /** Null while not listening. */
     val port: Int? = null,
+    /** Newest conversation first. */
     val peers: List<PeerRow> = emptyList(),
     val pairing: PairingState = PairingState.Idle,
     val connecting: Set<String> = emptySet(),
     val connected: Set<String> = emptySet(),
     /** Paired phones seen on this network. */
     val nearby: Set<String> = emptySet(),
-    val chats: Map<String, List<ChatLine>> = emptyMap(),
     val notice: String? = null,
+    /** A phone just paired, whose chat should open; see [PairlineViewModel.openedPaired]. */
+    val justPaired: String? = null,
 )
 
 /** Everything here runs on the main thread; the net module moves I/O off it. */
@@ -123,18 +138,16 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
             }
             _state.update { it.copy(deviceId = id) }
         }
-        attempt("Could not load the paired phones") {
-            store.peers().collect { found ->
+        attempt("Could not load the chats") {
+            store.conversations().collect { found ->
+                val shared = found.groupingBy { it.displayName }.eachCount().filterValues { it > 1 }.keys
                 val peers = found.map {
-                    PeerRow(it.publicKey.toHex(), it.displayName, deviceId(it.publicKey).toHex().take(8))
+                    val id = deviceId(it.publicKey).toHex().take(8)
+                    // Two phones of the same model would otherwise look the same.
+                    val name = if (it.displayName in shared) "${it.displayName} ($id)" else it.displayName
+                    PeerRow(it.publicKey.toHex(), name, id, it.lastBody, it.lastOutgoing, it.lastAtMs, it.unread)
                 }
                 _state.update { it.copy(peers = peers) }
-            }
-        }
-        attempt("Could not load the messages") {
-            store.messages(SHOWN_MESSAGES).collect { found ->
-                val chats = found.groupBy({ it.peerKey.toHex() }) { ChatLine(it.id, it.body, it.outgoing, it.delivered) }
-                _state.update { it.copy(chats = chats) }
             }
         }
     }
@@ -313,8 +326,25 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private suspend fun save(peer: NewPeer) =
+    private suspend fun save(peer: NewPeer) {
         store.savePeer(peer.peerStatic, peer.pairSecret, cleanName(peer.displayName))
+        _state.update { it.copy(justPaired = peer.peerStatic.toHex()) }
+    }
+
+    /** The screen has opened the chat with the phone that just paired. */
+    fun openedPaired() = _state.update { it.copy(justPaired = null) }
+
+    // ---------- texts ----------
+
+    /** The latest texts with a peer, oldest first, kept up to date. */
+    fun messages(key: String): Flow<List<ChatLine>> = store.messagesWith(key.hexToBytes(), SHOWN_MESSAGES).map { rows ->
+        rows.map { ChatLine(it.id, it.body, it.outgoing, it.delivered, it.sentAtMs) }
+    }
+
+    /** The user has seen a peer's texts up to [upTo] (a [ChatLine.id]). */
+    fun markRead(key: String, upTo: Long) {
+        attempt("Could not update the chat") { store.markRead(key.hexToBytes(), upTo) }
+    }
 
     // ---------- sessions ----------
 
@@ -506,7 +536,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
             return false
         }
 
-        /** Texts to show, across all chats, until there is a proper chat screen. */
+        /** Texts a chat shows, newest last. Older ones stay stored. */
         private const val SHOWN_MESSAGES = 500
 
         private const val INVITE_SCHEME = "pairline://pair?"
