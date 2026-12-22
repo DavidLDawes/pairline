@@ -38,6 +38,9 @@ data object ThisPhoneKey : NavKey
 @Serializable
 data object AboutKey : NavKey
 
+@Serializable
+data object LicencesKey : NavKey
+
 /** The app's screens. Each shows the view model's notices as snackbars. */
 @Composable
 fun PairlineApp(
@@ -93,7 +96,8 @@ fun PairlineApp(
                 )
             }
             entry<ThisPhoneKey> { ThisPhoneScreen(state, back) }
-            entry<AboutKey> { AboutScreen(back) }
+            entry<AboutKey> { AboutScreen(back, licences = { backStack.add(LicencesKey) }) }
+            entry<LicencesKey> { LicencesScreen(back) }
         },
     )
 }

@@ -11,6 +11,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -21,7 +22,7 @@ import androidx.compose.ui.unit.dp
 /** How Pairline works, what it protects and how, and what it is built from. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AboutScreen(back: () -> Unit) = Scaffold(
+fun AboutScreen(back: () -> Unit, licences: () -> Unit) = Scaffold(
     topBar = { TopAppBar(navigationIcon = { BackButton(back) }, title = { Text("About Pairline") }) },
 ) { padding ->
     val context = LocalContext.current
@@ -66,9 +67,9 @@ fun AboutScreen(back: () -> Unit) = Scaffold(
             "Open source",
             "Pairline is free software under the Mozilla Public License 2.0. It is built on open-source " +
                 "libraries, among them the snow Noise library, RustCrypto's ML-KEM, BLAKE3, SQLCipher, " +
-                "ZXing, JNA and Android Jetpack. Their licence notices will be listed here before the " +
-                "first release.",
+                "ZXing, JNA and Android Jetpack.",
         )
+        TextButton(onClick = licences) { Text("Open-source licences") }
     }
 }
 

@@ -49,7 +49,7 @@ pub const INVITE_SCHEME: &str = "pairline://pair?";
 
 const MAX_NOISE_MSG: usize = 65_535;
 
-fn pattern() -> Result<snow::params::NoiseParams> {
+pub(crate) fn pattern() -> Result<snow::params::NoiseParams> {
     format!("Noise_XKpsk3_{SUITE}").parse().map_err(Error::Noise)
 }
 

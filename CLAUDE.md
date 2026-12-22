@@ -15,6 +15,7 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
   - `crates/p2p-testkit` — in-memory end-to-end tests over re-chunked framed streams.
   - `fuzz/` — cargo-fuzz targets (nightly, outside the workspace).
   - `deny.toml` — licence/advisory policy (MPL-2.0-compatible licences only; no AGPL/GPL).
+  - `about.toml`, `about.hbs` — cargo-about config and template for the app's Rust licence list (`android/app/src/main/assets/rust-licenses.json`, checked in; CI checks it is current).
 - `android/` — Gradle project (AGP 9.1.1 with built-in Kotlin, so no `kotlin-android` plugin; Kotlin 2.3.20; Compose BOM 2026.09.00; minSdk 26, targetSdk/compileSdk 37).
   - `app` — Compose UI (Navigation 3: `PairlineApp` hosts `ChatsScreen`, `ChatScreen`, `PairScreen`, `ThisPhoneScreen`, `AboutScreen`) over `Messenger`, the app-wide state and connections (one per process, `Messenger.get`); `MessagingService` (foreground service while connected) and `Notifications`; flavours `play` and `foss`.
   - `core-bindings` — Exec tasks run `cargo ndk` (→ `src/main/jniLibs`) and `uniffi-bindgen` (→ `src/main/kotlin/generated`) before `preBuild`; both outputs are git-ignored. Uses JNA (`@aar`).
@@ -28,17 +29,18 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
 ```sh
 cd core
 cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 cargo deny check                       # cargo install cargo-deny
-cargo run -p p2p-ffi --bin uniffi-bindgen -- generate --library target/debug/libpairline_core.so --language kotlin --out-dir /tmp/kt
+cargo about generate --frozen -m crates/p2p-ffi/Cargo.toml -o ../android/app/src/main/assets/rust-licenses.json about.hbs  # after Rust dependency changes; cargo install cargo-about --features cli
+cargo run -p p2p-ffi --features bindgen --bin uniffi-bindgen -- generate --library target/debug/libpairline_core.so --language kotlin --out-dir /tmp/kt
 
 cd android                             # needs Android SDK + NDK, cargo-ndk, Rust Android targets
 ./gradlew assemblePlayDebug assembleFossDebug
 ./gradlew :net:testDebugUnitTest       # sockets + real Rust core, on the host JVM
 ./gradlew :app:testPlayDebugUnitTest   # QR encoding and reading
 ./gradlew :data:connectedDebugAndroidTest  # database and Keystore; needs an emulator or phone, not in CI
-./gradlew -PrustRelease=true assemblePlayRelease
+./gradlew assemblePlayRelease assembleFossRelease  # release Rust core; signed only if pairline.keystore etc. are set (README)
 ```
 
 ## Conventions
@@ -81,6 +83,12 @@ Done:
   - Outgoing connections are bound to Wi-Fi or Ethernet (`LocalNetworks`); a phone without either says "this phone isn't on Wi-Fi".
   - A launcher icon (adaptive, with a monochrome layer).
   - Checked between two API 37.1 emulators: upgrades from version 4 kept the chats; without Wi-Fi, connecting was refused; the refusal message; rename and clearing it; unpair (the other phone kept its chat, files deleted here), pairing again restored that chat, Delete chat removed it and its files; unpairing the last chat returned to the empty list. No crashes, nothing sensitive in logcat.
+- Release readiness (2026-12-22):
+  - Release builds: R8 and resource shrinking, LTO for the Rust core (a release core whenever a Gradle release task runs), signing from `pairline.keystore` properties outside the repo (unsigned without them, as F-Droid builds), and no Google-encrypted dependency blob in APKs. 10.7 MB each. Checked on two API 37.1 emulators, signed with a throwaway key: pairing by QR, texts both ways, a 3 MB file (SHA-256 matched after Save), background notifications and the foreground service, Disconnect's explanation, the licence screen. No crashes, no message text in logcat.
+  - Licences: About → Open-source licences lists the Rust crates (from cargo-about, checked in) and the Android libraries (AboutLibraries plugin at build time, offline, with texts in `android/app/aboutlibraries/licenses`). Its strict mode fails the build on any licence not allowed for that library.
+  - UniFFI's CLI is behind the `p2p-ffi` feature `bindgen`, so clap and the generator stay out of the Android library.
+  - Noise test vectors: cacophony's (an independent Haskell implementation) for `Noise_XKpsk3` and `Noise_IKpsk2` with our suite, run through the same `NoiseParams` as the app (`p2p-core/src/noise_vectors.rs`). They match.
+  - Closing with a reason (`Close`, `Unpair`) no longer races: sending and closing at once could reset the connection and lose the message when the other side's data was unread (reproduced about 1 in 10 over loopback). The sender now shuts down its output and waits up to 1 s for the other side, which closes as soon as it reads the message.
 - Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
 
 Not yet verified:
@@ -101,7 +109,6 @@ Local setup notes (Windows):
 
 1. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
    - hotspot fallback.
-2. Add official Noise test vectors and an interop test against a second Noise implementation.
 
 ## Open questions (owner: David)
 

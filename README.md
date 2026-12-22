@@ -46,8 +46,8 @@ docs/             Design and protocol documents
 
 ```sh
 cd core
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo deny check          # needs `cargo install cargo-deny`
 ```
 
@@ -61,7 +61,13 @@ cd android
 ./gradlew assemblePlayDebug assembleFossDebug
 ./gradlew :net:testDebugUnitTest      # networking tests, on the host
 ./gradlew :app:testPlayDebugUnitTest  # QR code tests
+./gradlew assemblePlayRelease assembleFossRelease  # minified, with a release Rust core
 ```
+
+Release APKs are unsigned unless `pairline.keystore`,
+`pairline.keystore.password`, `pairline.key.alias` and `pairline.key.password`
+are set, for example in `~/.gradle/gradle.properties`; keep them out of the
+repository.
 
 The `core-bindings` module builds the Rust core for each ABI with `cargo-ndk`
 and generates the Kotlin bindings with UniFFI as part of the Gradle build. The
@@ -74,8 +80,8 @@ C++ workload and a Windows SDK. Run cargo from PowerShell or cmd: Git Bash's
 `link` command can shadow the MSVC linker.
 
 **CI** (`.github/workflows/`) runs formatting, clippy, tests and `cargo deny`
-for the core, runs the Android networking tests and builds both debug APKs on
-every pull request.
+for the core, checks the app's list of Rust licences is current, runs the
+Android networking tests and builds both debug APKs on every pull request.
 
 ## Documents
 

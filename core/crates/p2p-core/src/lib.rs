@@ -22,6 +22,8 @@ pub mod files;
 pub mod framing;
 mod hybrid;
 pub mod keys;
+#[cfg(test)]
+mod noise_vectors;
 pub mod pairing;
 pub mod session;
 
