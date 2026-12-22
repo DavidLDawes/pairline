@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use p2p_core::discovery;
+use p2p_core::files;
 use p2p_core::framing;
 use p2p_core::keys::{self, StaticKeypair};
 use p2p_core::pairing::{self, PairingInvite};
@@ -396,7 +397,32 @@ pub enum Incoming {
     Close {
         reason: String,
     },
-    /// Messages not yet handled by these bindings (files, unpair, ...).
+    /// Checked against the limits in `p2p_core::files`, like every file message.
+    FileOffer {
+        offer_id: Vec<u8>,
+        name: String,
+        size: u64,
+        mime_type: String,
+        blake3_hash: Vec<u8>,
+        sent_at_ms: i64,
+    },
+    FileAccept {
+        offer_id: Vec<u8>,
+        resume_offset: u64,
+    },
+    FileReject {
+        offer_id: Vec<u8>,
+        reason: String,
+    },
+    FileChunk {
+        offer_id: Vec<u8>,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    FileDone {
+        offer_id: Vec<u8>,
+    },
+    /// Messages not yet handled by these bindings (unpair, ...).
     Other,
 }
 
@@ -415,6 +441,28 @@ impl From<Envelope> for Incoming {
             Some(Body::Pong(p)) => Self::Pong { nonce: p.nonce },
             Some(Body::Rekey(_)) => Self::Rekey,
             Some(Body::Close(c)) => Self::Close { reason: c.reason },
+            Some(Body::FileOffer(o)) => Self::FileOffer {
+                offer_id: o.offer_id,
+                name: o.name,
+                size: o.size,
+                mime_type: o.mime_type,
+                blake3_hash: o.blake3_hash,
+                sent_at_ms: o.sent_at_ms,
+            },
+            Some(Body::FileAccept(a)) => Self::FileAccept {
+                offer_id: a.offer_id,
+                resume_offset: a.resume_offset,
+            },
+            Some(Body::FileReject(r)) => Self::FileReject {
+                offer_id: r.offer_id,
+                reason: r.reason,
+            },
+            Some(Body::FileChunk(c)) => Self::FileChunk {
+                offer_id: c.offer_id,
+                offset: c.offset,
+                data: c.data,
+            },
+            Some(Body::FileDone(d)) => Self::FileDone { offer_id: d.offer_id },
             _ => Self::Other,
         }
     }
@@ -549,13 +597,90 @@ impl SecureSession {
         self.seal(Body::Rekey(proto::Rekey {}))
     }
 
+    pub fn seal_file_offer(
+        &self,
+        offer_id: Vec<u8>,
+        name: String,
+        size: u64,
+        mime_type: String,
+        blake3_hash: Vec<u8>,
+        sent_at_ms: i64,
+    ) -> R<Vec<u8>> {
+        self.seal_file(Body::FileOffer(proto::FileOffer {
+            offer_id,
+            name,
+            size,
+            mime_type,
+            blake3_hash,
+            sent_at_ms,
+        }))
+    }
+
+    pub fn seal_file_accept(&self, offer_id: Vec<u8>, resume_offset: u64) -> R<Vec<u8>> {
+        self.seal_file(Body::FileAccept(proto::FileAccept {
+            offer_id,
+            resume_offset,
+        }))
+    }
+
+    pub fn seal_file_reject(&self, offer_id: Vec<u8>, reason: String) -> R<Vec<u8>> {
+        self.seal_file(Body::FileReject(proto::FileReject { offer_id, reason }))
+    }
+
+    /// `data` is at most 60 KiB (`p2p_core::files::MAX_CHUNK`).
+    pub fn seal_file_chunk(&self, offer_id: Vec<u8>, offset: u64, data: Vec<u8>) -> R<Vec<u8>> {
+        self.seal_file(Body::FileChunk(proto::FileChunk { offer_id, offset, data }))
+    }
+
+    pub fn seal_file_done(&self, offer_id: Vec<u8>) -> R<Vec<u8>> {
+        self.seal_file(Body::FileDone(proto::FileDone { offer_id }))
+    }
+
     pub fn should_rekey(&self) -> bool {
         self.inner.lock().expect("poisoned").should_rekey()
     }
 
-    /// Decrypt one received frame payload.
+    /// Decrypt one received frame payload. A file message outside the limits
+    /// is an error, like any other malformed message.
     pub fn open(&self, ciphertext: Vec<u8>) -> R<Incoming> {
-        Ok(self.inner.lock().expect("poisoned").open(&ciphertext)?.into())
+        let envelope = self.inner.lock().expect("poisoned").open(&ciphertext)?;
+        if let Some(body) = &envelope.body {
+            files::check(body)?;
+        }
+        Ok(envelope.into())
+    }
+}
+
+impl SecureSession {
+    /// Never send what the other phone would refuse.
+    fn seal_file(&self, body: Body) -> R<Vec<u8>> {
+        files::check(&body)?;
+        self.seal(body)
+    }
+}
+
+// ---------- files ----------
+
+/// BLAKE3-256 over a file, fed in pieces of any size.
+#[derive(uniffi::Object, Default)]
+pub struct FileHasher {
+    inner: Mutex<files::FileHasher>,
+}
+
+#[uniffi::export]
+impl FileHasher {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn update(&self, bytes: Vec<u8>) {
+        self.inner.lock().expect("poisoned").update(&bytes);
+    }
+
+    /// The 32-byte hash of everything given so far.
+    pub fn finish(&self) -> Vec<u8> {
+        self.inner.lock().expect("poisoned").finish().to_vec()
     }
 }
 
@@ -616,5 +741,48 @@ mod tests {
             Incoming::Text { body, .. } => assert_eq!(body, "hi Ann"),
             _ => panic!("expected text"),
         }
+
+        // A file, in one chunk.
+        let hasher = FileHasher::new();
+        hasher.update(b"file bytes".to_vec());
+        let hash = hasher.finish();
+        let offer = bob_session
+            .seal_file_offer(vec![2; 16], "a.txt".into(), 10, "text/plain".into(), hash.clone(), 6)
+            .unwrap();
+        match acc.session.open(offer).unwrap() {
+            Incoming::FileOffer {
+                name,
+                size,
+                blake3_hash,
+                sent_at_ms,
+                ..
+            } => {
+                assert_eq!((name.as_str(), size, sent_at_ms), ("a.txt", 10, 6));
+                assert_eq!(blake3_hash, hash);
+            }
+            _ => panic!("expected an offer"),
+        }
+        let accept = acc.session.seal_file_accept(vec![2; 16], 0).unwrap();
+        assert!(matches!(
+            bob_session.open(accept).unwrap(),
+            Incoming::FileAccept { resume_offset: 0, .. }
+        ));
+        let chunk = bob_session
+            .seal_file_chunk(vec![2; 16], 0, b"file bytes".to_vec())
+            .unwrap();
+        match acc.session.open(chunk).unwrap() {
+            Incoming::FileChunk { offset, data, .. } => assert_eq!((offset, data.as_slice()), (0, &b"file bytes"[..])),
+            _ => panic!("expected a chunk"),
+        }
+        let done = bob_session.seal_file_done(vec![2; 16]).unwrap();
+        assert!(matches!(acc.session.open(done).unwrap(), Incoming::FileDone { .. }));
+
+        // Nothing over the limits goes out.
+        assert!(
+            bob_session
+                .seal_file_chunk(vec![2; 16], 0, vec![0; files::MAX_CHUNK + 1])
+                .is_err()
+        );
+        assert!(bob_session.seal_file_done(vec![2; 15]).is_err());
     }
 }

@@ -10,7 +10,7 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
 
 - `proto/envelope.proto` — wire messages; compiled into Rust by `p2p-core/build.rs` (protox, no `protoc` needed).
 - `core/` — Rust workspace (MSRV 1.89, edition 2024).
-  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3`; the host's `PairDecision` carries the random `pair_secret`), `session` (`Noise_IKpsk2`, auto-rekey), `hybrid` (ML-KEM-1024 secret mixed into both PSKs). Never opens sockets or touches storage.
+  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3`; the host's `PairDecision` carries the random `pair_secret`), `session` (`Noise_IKpsk2`, auto-rekey), `files` (file-message limits, BLAKE3 hasher), `hybrid` (ML-KEM-1024 secret mixed into both PSKs). Never opens sockets or touches storage.
   - `crates/p2p-ffi` — UniFFI bindings; library name `pairline_core`, Kotlin package `io.github.davidldawes.pairline.core`; `uniffi-bindgen` binary.
   - `crates/p2p-testkit` — in-memory end-to-end tests over re-chunked framed streams.
   - `fuzz/` — cargo-fuzz targets (nightly, outside the workspace).
@@ -18,8 +18,8 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
 - `android/` — Gradle project (AGP 9.1.1 with built-in Kotlin, so no `kotlin-android` plugin; Kotlin 2.3.20; Compose BOM 2026.09.00; minSdk 26, targetSdk/compileSdk 37).
   - `app` — Compose UI (Navigation 3: `PairlineApp` hosts `ChatsScreen`, `ChatScreen`, `PairScreen`, `ThisPhoneScreen`); flavours `play` and `foss`.
   - `core-bindings` — Exec tasks run `cargo ndk` (→ `src/main/jniLibs`) and `uniffi-bindgen` (→ `src/main/kotlin/generated`) before `preBuild`; both outputs are git-ignored. Uses JNA (`@aar`).
-  - `data` — `KeyWrapper` (Keystore AES-256-GCM, StrongBox if present), `IdentityStore`, `PairlineStore` (Room 3 on SQLCipher: peers, pair secrets, texts, outbox; use `PairlineStore.get`). Schemas are checked in under `data/schemas`; a schema change needs a version bump and a migration.
-  - `net` — `FramedConnection` (TCP + core framing; cancelling closes the socket), `Pairing` (`hostPairing`/`joinPairing`), `PeerConnection` (sessions, acks, keep-alive, rekey), `SessionListener`, `lanAddresses`, `DiscoveryTags` and `LanDiscovery` (DNS-SD adverts with rotating tags). `HostPeer` (a test) stands in for a second phone; see "Real phone" below.
+  - `data` — `KeyWrapper` (Keystore AES-256-GCM, StrongBox if present), `IdentityStore`, `PairlineStore` (Room 3 on SQLCipher: peers, pair secrets, texts, files, outbox; use `PairlineStore.get`). Schemas are checked in under `data/schemas`; a schema change needs a version bump and a migration.
+  - `net` — `FramedConnection` (TCP + core framing; cancelling closes the socket), `Pairing` (`hostPairing`/`joinPairing`), `PeerConnection` (sessions, acks, keep-alive, rekey), `FileExchange` (offers, chunks, resume; bytes in a `FileSpool` under `filesDir/files`), `SessionListener`, `lanAddresses`, `DiscoveryTags` and `LanDiscovery` (DNS-SD adverts with rotating tags). `HostPeer` (a test) stands in for a second phone; see "Real phone" below.
 - `.github/workflows/` — GitHub Actions: `rust.yml` (fmt, clippy, tests, cargo-deny) and `android.yml` (`net` tests and both debug flavours).
 - `server/` — empty until phase 2.
 
@@ -72,6 +72,9 @@ Done:
 
 - Messaging screens (2026-12-21): Navigation 3 screens in `app`: the chat list (`ChatsScreen`: newest first, last text, time, unread badge, connection status), a chat (`ChatScreen`: bubbles with time and Waiting/Delivered, a message box, an overflow menu with Connect, Disconnect and Connect by address), `PairScreen` (opens the new chat once paired) and `ThisPhoneScreen` (device ID, addresses). Notices are snackbars. Two peers with the same name show their device IDs. The database is at version 2 (`peers.last_read_id`, an auto-migration that counts older texts as read). Checked between two API 37.1 emulators: an in-place upgrade from the version 1 build kept peers and texts, pairing opened the new chat, the emulators found each other over the virtual Wi-Fi's IPv6 and connected by themselves, texts went both ways, the badge counted and cleared on opening, Disconnect and Connect worked, and the open chat survived rotation. No crashes, no message text in logcat.
 
+- Files (2026-12-21): send any file from the system picker; it is copied into the app, offered, sent in 60 KiB chunks and checked against its BLAKE3 hash, and resumes on the next connection after a cut. Received files can be opened in another app (`FileProvider`, whole files only) or saved through the Storage Access Framework. Database version 3 adds the file columns. Loopback tests cover a whole file, resuming, a damaged copy, a repeated offer, an empty file and unsafe names. Checked between two API 37.1 emulators: an upgrade from version 2 kept everything; a 94 kB PNG and a 40 MiB file arrived with matching SHA-256; a 40 MiB transfer cut at 18.7 MB by Disconnect resumed on Connect and finished intact; Open showed the photo in Google Photos and Save wrote an identical copy to Downloads. A 40 MiB file took about 12 s between the emulators (3.3 MiB/s; the same code does 34 MiB/s over localhost, so the emulators' network is the likely limit). No crashes. Not tried: real phones or real Wi-Fi.
+- Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
+
 Not yet verified:
 - Never run between two physical phones. One real phone has been tested: see "Real phone" above.
 
@@ -87,7 +90,7 @@ Local setup notes (Windows):
 ## Next steps
 
 1. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
-   - file transfer with resume; hotspot fallback; foreground service (with notifications for new texts).
+   - hotspot fallback; foreground service (with notifications for new texts and files).
 2. Add official Noise test vectors and an interop test against a second Noise implementation.
 
 ## Open questions (owner: David)

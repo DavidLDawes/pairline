@@ -100,7 +100,10 @@ private fun PeerItem(peer: PeerRow, status: String, onClick: () -> Unit) = ListI
     leadingContent = { StatusDot(status) },
     supportingContent = {
         Column {
-            val preview = peer.lastBody?.let { if (peer.lastMine) "You: $it" else it } ?: "No messages yet"
+            val preview = peer.lastBody
+                ?.let { if (peer.lastFile) "File: $it" else it }
+                ?.let { if (peer.lastMine) "You: $it" else it }
+                ?: "No messages yet"
             Text(preview, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(status, style = MaterialTheme.typography.labelSmall)
         }

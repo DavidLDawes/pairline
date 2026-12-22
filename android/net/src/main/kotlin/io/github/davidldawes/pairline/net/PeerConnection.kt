@@ -32,6 +32,9 @@ private const val KEEP_ALIVE_MISSES = 3
 sealed interface PeerEvent {
     class TextReceived(val messageId: ByteArray, val body: String, val sentAtMs: Long) : PeerEvent
     class Delivered(val messageIds: List<ByteArray>) : PeerEvent
+
+    /** A file message, for [FileExchange.handle]. */
+    class File internal constructor(internal val message: Incoming) : PeerEvent
 }
 
 /**
@@ -104,11 +107,14 @@ class PeerConnection private constructor(
             is Incoming.Ack -> onEvent(PeerEvent.Delivered(message.messageIds))
             is Incoming.Ping -> send { it.sealPong(message.nonce) }
             is Incoming.Close -> throw IOException("closed by the other phone")
+            is Incoming.FileOffer, is Incoming.FileAccept, is Incoming.FileReject,
+            is Incoming.FileChunk, is Incoming.FileDone,
+            -> onEvent(PeerEvent.File(message))
             is Incoming.Pong, Incoming.Rekey, Incoming.Other -> Unit
         }
     }
 
-    private suspend fun send(seal: (SecureSession) -> ByteArray) = sending.withLock {
+    internal suspend fun send(seal: (SecureSession) -> ByteArray) = sending.withLock {
         if (session.shouldRekey()) connection.send(session.sealRekey())
         connection.send(withContext(Dispatchers.Default) { seal(session) })
     }

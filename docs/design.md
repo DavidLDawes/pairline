@@ -140,7 +140,7 @@ One hardware-backed Keystore key protects everything else. App data on disk is c
 1. **Wrapping key:** AES-256-GCM in `AndroidKeyStore`, non-exportable, in StrongBox when the phone has it and the TEE otherwise.
 2. **Identity key:** the X25519 static private key is created in software, because `snow` needs the raw scalar. It is stored only after AES-GCM wrapping with the Keystore key. Keystore's own X25519 support can't feed `snow`, and it isn't on every device.
 3. **Database key:** a random 32-byte SQLCipher raw key, wrapped the same way. It stays in memory while the database is open. If it is lost or wrong, opening fails and the file is kept. SQLCipher holds peers, pair secrets, messages and the outbox.
-4. **Received files:** written to app-private storage by default. An explicit **Save** copies a file out through the Storage Access Framework; after that, it is the user's.
+4. **Received files:** written to app-private storage by default. An explicit **Save** copies a file out through the Storage Access Framework; after that, it is the user's. **Open** lets one app the user picks read that one file, through a `FileProvider` that covers only whole files. Files rely on Android's file-based encryption, not SQLCipher; the database holds their names, sizes and hashes. A file from a paired phone is accepted if there is room for it plus 64 MiB; for now that is automatic. Decided (2026-12-21): a per-peer setting, "Auto-accept file transfers". With it on, files are accepted at once; with it off, the receiving user approves each offer. Sent files are copied in when the user picks them, so a transfer can resume even if the original moves.
 5. **In memory:** the Rust core keeps keys in `zeroize` types and wipes session keys on close. Kotlin passes key material as `ByteArray` and clears it after use, never as `String`.
 
 **Optional app lock:** a second Keystore key that requires biometric or device-credential authentication (`setUserAuthenticationRequired`). It gates opening the database. Without it, data is protected while the phone is locked but readable by anyone who unlocks it.
@@ -326,7 +326,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Done and checked between two emulators with a simulated camera; not yet on real phones.)*
 5. NSD discovery with rotating tags; `IKpsk2` reconnects. *(Done: checked between a real phone and a computer standing in for a second phone, including a tag rotation; not yet between two phones. Wire details are in protocol.md.)*
 6. Messaging UI, outbox and acks. *(Done.)*
-7. File transfer with resume.
+7. File transfer with resume. *(Done.)*
 8. Hotspot fallback, foreground service.
 9. External security review, then beta.
 

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!-- Whole files only, never partial ones. Another app sees one only when the
+     user opens it, and only that one. -->
+<paths>
+    <files-path name="sent" path="files/sent/" />
+    <files-path name="received" path="files/received/" />
+</paths>

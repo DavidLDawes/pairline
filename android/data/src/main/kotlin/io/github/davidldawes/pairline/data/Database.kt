@@ -13,6 +13,7 @@ import androidx.room3.OnConflictStrategy
 import androidx.room3.PrimaryKey
 import androidx.room3.Query
 import androidx.room3.RoomDatabase
+import androidx.room3.Transaction
 import androidx.room3.migration.AutoMigrationSpec
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
@@ -27,7 +28,11 @@ internal class PeerEntity(
     @ColumnInfo(name = "last_read_id", defaultValue = "0") val lastReadId: Long = 0,
 )
 
-/** A text in either direction. [id] is the order it was stored on this phone. */
+/**
+ * A text or file in either direction. [id] is the order it was stored on this
+ * phone. A file has a [fileSize] (columns added in version 3), and its
+ * [body] is the file name.
+ */
 @Entity(
     tableName = "messages",
     foreignKeys = [
@@ -51,6 +56,12 @@ internal class MessageEntity(
     @ColumnInfo(name = "sent_at_ms") val sentAtMs: Long,
     /** Outgoing only: the other phone has acknowledged it. */
     val delivered: Boolean = false,
+    @ColumnInfo(name = "file_size") val fileSize: Long? = null,
+    @ColumnInfo(name = "file_hash") val fileHash: ByteArray? = null,
+    @ColumnInfo(name = "mime_type") val mimeType: String? = null,
+    /** One of [FileState]. */
+    @ColumnInfo(name = "file_state", defaultValue = "0") val fileState: Int = FileState.PENDING,
+    @ColumnInfo(name = "file_error") val fileError: String? = null,
 )
 
 internal class PeerSecretRow(
@@ -65,6 +76,7 @@ internal class ConversationRow(
     @ColumnInfo(name = "last_body") val lastBody: String?,
     @ColumnInfo(name = "last_outgoing") val lastOutgoing: Boolean?,
     @ColumnInfo(name = "last_at") val lastAtMs: Long?,
+    @ColumnInfo(name = "last_file") val lastFile: Boolean?,
     val unread: Int,
 )
 
@@ -90,7 +102,7 @@ internal interface PairlineDao {
     /** Newest conversation first; peers with no texts last, oldest pairing first. */
     @Query(
         "SELECT p.public_key, p.display_name, m.body AS last_body, m.outgoing AS last_outgoing, " +
-            "m.sent_at_ms AS last_at, (SELECT COUNT(*) FROM messages u WHERE u.peer_key = p.public_key " +
+            "m.sent_at_ms AS last_at, m.file_size IS NOT NULL AS last_file, (SELECT COUNT(*) FROM messages u WHERE u.peer_key = p.public_key " +
             "AND u.outgoing = 0 AND u.id > p.last_read_id) AS unread FROM peers p " +
             "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages x WHERE x.peer_key = p.public_key) " +
             "ORDER BY m.id IS NULL, m.id DESC, p.rowid",
@@ -112,8 +124,54 @@ internal interface PairlineDao {
     @Query("SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT :limit) ORDER BY id")
     fun latestMessages(limit: Int): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE peer_key = :peer AND outgoing = 1 AND delivered = 0 ORDER BY id")
+    @Query(
+        "SELECT * FROM messages WHERE peer_key = :peer AND outgoing = 1 AND delivered = 0 " +
+            "AND file_state != ${FileState.FAILED} ORDER BY id",
+    )
     fun outbox(peer: ByteArray): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages WHERE peer_key = :peer AND outgoing = :outgoing AND message_id = :messageId")
+    suspend fun message(peer: ByteArray, outgoing: Boolean, messageId: ByteArray): MessageEntity?
+
+    @Query(
+        "INSERT OR IGNORE INTO messages (peer_key, message_id, outgoing, body, sent_at_ms, delivered, " +
+            "file_size, file_hash, mime_type, file_state) " +
+            "VALUES (:peer, :messageId, 0, :name, :sentAtMs, 0, :size, :hash, :mimeType, ${FileState.PENDING})",
+    )
+    suspend fun addReceivedFile(
+        peer: ByteArray,
+        messageId: ByteArray,
+        name: String,
+        sentAtMs: Long,
+        size: Long,
+        hash: ByteArray,
+        mimeType: String,
+    )
+
+    @Query(
+        "UPDATE messages SET file_state = :state, file_error = :error " +
+            "WHERE peer_key = :peer AND outgoing = :outgoing AND message_id = :messageId AND file_size IS NOT NULL",
+    )
+    suspend fun setFileState(peer: ByteArray, outgoing: Boolean, messageId: ByteArray, state: Int, error: String?)
+
+    /** Store an incoming file's offer unless it is stored already; a failed one starts again. */
+    @Transaction
+    suspend fun offeredFile(
+        peer: ByteArray,
+        messageId: ByteArray,
+        name: String,
+        sentAtMs: Long,
+        size: Long,
+        hash: ByteArray,
+        mimeType: String,
+    ): MessageEntity {
+        addReceivedFile(peer, messageId, name, sentAtMs, size, hash, mimeType)
+        val stored = message(peer, outgoing = false, messageId = messageId)!!
+        if (stored.fileState == FileState.FAILED) {
+            setFileState(peer, outgoing = false, messageId = messageId, state = FileState.PENDING, error = null)
+        }
+        return stored
+    }
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun add(message: MessageEntity)
@@ -128,10 +186,20 @@ internal interface PairlineDao {
     suspend fun markDelivered(peer: ByteArray, messageId: ByteArray)
 }
 
+/** Where a file stands. An outgoing file that arrived is also [MessageEntity.delivered]. */
+object FileState {
+    const val PENDING = 0
+    const val DONE = 1
+    const val FAILED = 2
+}
+
 @Database(
     entities = [PeerEntity::class, MessageEntity::class],
-    version = 2,
-    autoMigrations = [AutoMigration(from = 1, to = 2, spec = MarkExistingRead::class)],
+    version = 3,
+    autoMigrations = [
+        AutoMigration(from = 1, to = 2, spec = MarkExistingRead::class),
+        AutoMigration(from = 2, to = 3),
+    ],
 )
 internal abstract class PairlineDatabase : RoomDatabase() {
     abstract fun dao(): PairlineDao

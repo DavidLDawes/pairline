@@ -907,6 +907,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "blake2",
+ "blake3",
  "getrandom 0.4.4",
  "ml-kem",
  "prost",

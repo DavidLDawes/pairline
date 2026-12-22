@@ -33,6 +33,8 @@ class Conversation(
     val lastBody: String?,
     val lastOutgoing: Boolean,
     val lastAtMs: Long?,
+    /** The newest message is a file, and [lastBody] its name. */
+    val lastFile: Boolean,
     /** Incoming texts newer than the last one [PairlineStore.markRead] was given. */
     val unread: Int,
 )
@@ -40,16 +42,22 @@ class Conversation(
 /** A paired device with its secret. Wipe [pairSecret] after use. */
 class PeerWithSecret(val publicKey: ByteArray, val pairSecret: ByteArray)
 
-/** A stored text. [id] rises in the order texts were stored on this phone. */
+/** A stored text or file. [id] rises in the order they were stored on this phone. */
 class StoredMessage(
     val id: Long,
     val peerKey: ByteArray,
     val messageId: ByteArray,
+    /** The text, or a file's name. */
     val body: String,
     val sentAtMs: Long,
     val outgoing: Boolean,
     val delivered: Boolean,
+    /** Null for a text. */
+    val file: StoredFile? = null,
 )
+
+/** A file's details. [state] is one of [FileState]; [error] says why it failed. */
+class StoredFile(val size: Long, val hash: ByteArray, val mimeType: String, val state: Int, val error: String?)
 
 /**
  * Paired devices, texts and the outbox, in one SQLCipher database.
@@ -92,22 +100,27 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
     /** Every paired device, newest conversation first. */
     fun conversations(): Flow<List<Conversation>> = query { dao ->
         dao.conversations().map { rows ->
-            rows.map { Conversation(it.publicKey, it.displayName, it.lastBody, it.lastOutgoing == true, it.lastAtMs, it.unread) }
+            rows.map {
+                Conversation(
+                    it.publicKey, it.displayName, it.lastBody, it.lastOutgoing == true, it.lastAtMs,
+                    it.lastFile == true, it.unread,
+                )
+            }
         }
     }
 
     /** The latest [limit] texts with [peer], oldest first. */
     fun messagesWith(peer: ByteArray, limit: Int): Flow<List<StoredMessage>> =
-        query { dao -> dao.messagesWith(peer, limit).map(::toStored) }
+        query { dao -> dao.messagesWith(peer, limit).map(::toStoredList) }
 
     /** The user has seen [peer]'s texts up to and including [upTo] (a [StoredMessage.id]). */
     suspend fun markRead(peer: ByteArray, upTo: Long) = run { it.markRead(peer, upTo) }
 
     /** The latest texts with every peer, oldest first. */
-    fun messages(limit: Int): Flow<List<StoredMessage>> = query { dao -> dao.latestMessages(limit).map(::toStored) }
+    fun messages(limit: Int): Flow<List<StoredMessage>> = query { dao -> dao.latestMessages(limit).map(::toStoredList) }
 
-    /** Texts [peer] hasn't acknowledged, oldest first, updated as they change. */
-    fun outbox(peer: ByteArray): Flow<List<StoredMessage>> = query { dao -> dao.outbox(peer).map(::toStored) }
+    /** Texts and files [peer] hasn't acknowledged, oldest first, updated as they change. Failed files are left out. */
+    fun outbox(peer: ByteArray): Flow<List<StoredMessage>> = query { dao -> dao.outbox(peer).map(::toStoredList) }
 
     /** Queue a text for [peer]; it leaves the outbox once [markDelivered]. */
     suspend fun queue(peer: ByteArray, messageId: ByteArray, body: String, sentAtMs: Long) = run {
@@ -118,6 +131,47 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
     suspend fun addReceived(peer: ByteArray, messageId: ByteArray, body: String, sentAtMs: Long) =
         run { it.addReceived(peer, messageId, body, sentAtMs) }
 
+    /** Queue a file for [peer], already copied in; it leaves the outbox once delivered or failed. */
+    suspend fun queueFile(
+        peer: ByteArray,
+        messageId: ByteArray,
+        name: String,
+        size: Long,
+        mimeType: String,
+        hash: ByteArray,
+        sentAtMs: Long,
+    ) = run {
+        it.add(
+            MessageEntity(
+                peerKey = peer, messageId = messageId, outgoing = true, body = name, sentAtMs = sentAtMs,
+                fileSize = size, fileHash = hash, mimeType = mimeType,
+            ),
+        )
+    }
+
+    /** Store a file [peer] offers, unless stored already, and return what is stored. A failed one starts again. */
+    suspend fun offeredFile(
+        peer: ByteArray,
+        messageId: ByteArray,
+        name: String,
+        size: Long,
+        mimeType: String,
+        hash: ByteArray,
+        sentAtMs: Long,
+    ): StoredMessage = run { toStored(it.offeredFile(peer, messageId, name, sentAtMs, size, hash, mimeType)) }
+
+    /** An incoming file is complete and checked. */
+    suspend fun fileArrived(peer: ByteArray, messageId: ByteArray) =
+        run { it.setFileState(peer, outgoing = false, messageId = messageId, state = FileState.DONE, error = null) }
+
+    /** A file can't be transferred; an outgoing one leaves the outbox. */
+    suspend fun fileFailed(peer: ByteArray, messageId: ByteArray, outgoing: Boolean, reason: String) =
+        run { it.setFileState(peer, outgoing, messageId, FileState.FAILED, reason) }
+
+    /** An outgoing file, or text, by its ID. */
+    suspend fun outgoing(peer: ByteArray, messageId: ByteArray): StoredMessage? =
+        run { dao -> dao.message(peer, outgoing = true, messageId = messageId)?.let(::toStored) }
+
     /** Record [peer]'s acknowledgements. IDs that aren't ours are ignored. */
     suspend fun markDelivered(peer: ByteArray, messageIds: List<ByteArray>) =
         run { dao -> messageIds.forEach { dao.markDelivered(peer, it) } }
@@ -125,9 +179,12 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
     /** For tests. */
     internal fun close() = database.close()
 
-    private fun toStored(rows: List<MessageEntity>) = rows.map {
-        StoredMessage(it.id, it.peerKey, it.messageId, it.body, it.sentAtMs, it.outgoing, it.delivered)
-    }
+    private fun toStoredList(rows: List<MessageEntity>) = rows.map(::toStored)
+
+    private fun toStored(it: MessageEntity) = StoredMessage(
+        it.id, it.peerKey, it.messageId, it.body, it.sentAtMs, it.outgoing, it.delivered,
+        it.fileSize?.let { size -> StoredFile(size, it.fileHash ?: ByteArray(0), it.mimeType.orEmpty(), it.fileState, it.fileError) },
+    )
 
     private suspend fun <T> run(block: suspend (PairlineDao) -> T): T = withContext(Dispatchers.IO) {
         try {

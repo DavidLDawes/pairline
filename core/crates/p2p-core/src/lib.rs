@@ -12,11 +12,13 @@
 //! - [`pairing`]: first-time pairing (`Noise_XKpsk3`) from a QR invite.
 //! - [`session`]: reconnecting paired peers (`Noise_IKpsk2`) and the
 //!   encrypted transport that follows.
+//! - [`files`]: limits for file messages, and the BLAKE3 file hash.
 //! - `hybrid`: the ML-KEM-1024 secret both handshakes mix into their PSK.
 //! - [`proto`]: generated wire messages (`proto/envelope.proto`).
 
 pub mod discovery;
 pub mod error;
+pub mod files;
 pub mod framing;
 mod hybrid;
 pub mod keys;

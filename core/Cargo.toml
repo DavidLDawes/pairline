@@ -7,3 +7,13 @@ edition = "2024"
 license = "MPL-2.0"
 repository = "https://github.com/DavidLDawes/pairline"
 rust-version = "1.89"
+
+# Debug builds, the Android debug APKs included, run optimised: fully for
+# dependencies (ChaCha20-Poly1305, BLAKE3), lightly for our own crates, where
+# UniFFI's code that copies byte arrays across the boundary is compiled.
+# Unoptimised, a 40 MiB file took 22 s to send over localhost.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
