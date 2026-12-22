@@ -3,6 +3,7 @@ package io.github.davidldawes.pairline
 
 import android.app.Application
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,26 +13,37 @@ import io.github.davidldawes.pairline.core.PeerHello
 import io.github.davidldawes.pairline.core.deviceId
 import io.github.davidldawes.pairline.data.IdentityStore
 import io.github.davidldawes.pairline.data.PairlineStore
+import io.github.davidldawes.pairline.net.DiscoveryTags
 import io.github.davidldawes.pairline.net.Endpoint
+import io.github.davidldawes.pairline.net.LanDiscovery
 import io.github.davidldawes.pairline.net.LocalDevice
+import io.github.davidldawes.pairline.net.Nearby
 import io.github.davidldawes.pairline.net.NewPeer
 import io.github.davidldawes.pairline.net.PeerConnection
 import io.github.davidldawes.pairline.net.PeerEvent
+import io.github.davidldawes.pairline.net.PeerSecret
 import io.github.davidldawes.pairline.net.SessionListener
+import io.github.davidldawes.pairline.net.discoveryWindows
 import io.github.davidldawes.pairline.net.hostPairing
 import io.github.davidldawes.pairline.net.joinPairing
 import io.github.davidldawes.pairline.net.lanAddresses
 import io.github.davidldawes.pairline.net.newMessageId
 import io.github.davidldawes.pairline.net.withServer
 import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.security.GeneralSecurityException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,6 +79,8 @@ data class UiState(
     val pairing: PairingState = PairingState.Idle,
     val connecting: Set<String> = emptySet(),
     val connected: Set<String> = emptySet(),
+    /** Paired phones seen on this network. */
+    val nearby: Set<String> = emptySet(),
     val chats: Map<String, List<ChatLine>> = emptyMap(),
     val notice: String? = null,
 )
@@ -83,7 +97,15 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
+    private val discovery = LanDiscovery(application)
+    private var ownPublicKey: ByteArray? = null
     private val connections = mutableMapOf<String, PeerConnection>()
+    private val attachedAt = mutableMapOf<String, Long>()
+    private var nearby: Map<String, List<Endpoint>> = emptyMap()
+    private val autoConnects = mutableMapOf<String, Job>()
+
+    /** Peers the user disconnected; not reconnected until they are seen again or the user connects. */
+    private val held = mutableSetOf<String>()
     private var listening: Job? = null
     private var pairing: Job? = null
     private var decision: CompletableDeferred<Boolean>? = null
@@ -96,6 +118,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
             val id = withContext(Dispatchers.IO) {
                 val identity = loadIdentity()
                 identity.privateKey.fill(0)
+                ownPublicKey = identity.publicKey
                 deviceId(identity.publicKey).toHex()
             }
             _state.update { it.copy(deviceId = id) }
@@ -118,18 +141,97 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
 
     // ---------- listening ----------
 
-    /** Accept paired phones. Call while the app is in the foreground. */
+    /**
+     * Accept paired phones, and find them on the local network and connect.
+     * Call while the app is in the foreground.
+     */
     fun startListening() {
         if (listening?.isActive == true) return
         listening = attempt("Stopped listening") {
             try {
                 withServer(DEFAULT_PORT) { server ->
                     _state.update { it.copy(port = server.localPort) }
-                    SessionListener(device, store).run(server, ::attach)
+                    coroutineScope {
+                        launch { SessionListener(device, store).run(server, ::attach) }
+                        launch { discover(server.localPort) }
+                    }
                 }
             } finally {
                 _state.update { it.copy(port = null) }
+                onNearby(emptyList())
             }
+        }
+    }
+
+    private suspend fun discover(port: Int) {
+        val own = device.publicKey()
+        // New tags every window, and whenever a peer is added or changed.
+        val tags = combine(store.peers(), discoveryWindows()) { _, window -> window }.map { window ->
+            val peers = store.peerSecrets()
+            try {
+                DiscoveryTags.build(own, peers.map { PeerSecret(it.publicKey, it.pairSecret) }, window)
+            } finally {
+                peers.forEach { it.pairSecret.fill(0) }
+            }
+        }
+        discovery.run(port, tags, ::onNearby)
+    }
+
+    private fun onNearby(found: List<Nearby>) {
+        nearby = found.associate { it.publicKey.toHex() to it.endpoints }
+        _state.update { it.copy(nearby = nearby.keys) }
+        held.retainAll(nearby.keys)
+        autoConnects.entries.removeAll { (key, job) -> (key !in nearby).also { gone -> if (gone) job.cancel() } }
+        for (key in nearby.keys) {
+            if (autoConnects[key]?.isActive != true) autoConnects[key] = viewModelScope.launch { autoConnect(key) }
+        }
+    }
+
+    /**
+     * Keep a connection to a peer while it is in sight. The phone with the
+     * lower device ID connects; the other waits a little first, in case
+     * discovery works only one way (see docs/design.md).
+     */
+    private suspend fun autoConnect(key: String) {
+        val own = ownPublicKey ?: return
+        val goFirst = lowerId(own, key.hexToBytes())
+        var failures = 0
+        while (true) {
+            state.first { key !in it.connected && key !in it.connecting }
+            if (key in held) {
+                delay(1_000)
+                continue
+            }
+            delay(retryDelay(failures) + if (goFirst) 0 else ONE_WAY_GRACE_MS)
+            val now = state.value
+            if (key in held || key in now.connected || key in now.connecting) continue
+            val endpoints = nearby[key] ?: return
+            failures = if (tryOpen(key, endpoints)) 0 else failures + 1
+        }
+    }
+
+    /** Connect without telling the user about failures; [autoConnect] retries. */
+    private suspend fun tryOpen(key: String, endpoints: List<Endpoint>): Boolean = try {
+        open(key, endpoints)
+        true
+    } catch (_: IOException) {
+        false
+    } catch (_: CoreException) {
+        false
+    }
+
+    private suspend fun open(key: String, endpoints: List<Endpoint>) {
+        _state.update { it.copy(connecting = it.connecting + key) }
+        try {
+            val publicKey = key.hexToBytes()
+            val secret = store.findPairSecret(publicKey) ?: throw IOException("this phone is no longer paired")
+            try {
+                attach(PeerConnection.open(endpoints, device, publicKey, secret))
+            } finally {
+                secret.fill(0)
+            }
+        } finally {
+            _state.update { it.copy(connecting = it.connecting - key) }
         }
     }
 
@@ -216,27 +318,35 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
 
     // ---------- sessions ----------
 
+    /** Connect now: to [address] if one is typed, otherwise where discovery saw the peer. */
     fun connect(peer: PeerRow, address: String) {
         if (peer.key in state.value.connecting) return
         dismissNotice()
-        _state.update { it.copy(connecting = it.connecting + peer.key) }
+        held -= peer.key
         attempt("Could not connect") {
+            val endpoints = if (address.isBlank()) {
+                nearby[peer.key] ?: throw IOException(
+                    "${peer.name} isn't showing up on this network. Check that both phones are on the same Wi-Fi.",
+                )
+            } else {
+                listOf(parseEndpoint(address))
+            }
             try {
-                val endpoint = parseEndpoint(address)
-                val publicKey = peer.key.hexToBytes()
-                val secret = store.findPairSecret(publicKey) ?: throw IOException("this phone is no longer paired")
-                try {
-                    attach(PeerConnection.open(endpoint, device, publicKey, secret))
-                } finally {
-                    secret.fill(0)
-                }
-            } finally {
-                _state.update { it.copy(connecting = it.connecting - peer.key) }
+                open(peer.key, endpoints)
+            } catch (e: SocketException) {
+                throw unreachable(peer, e)
+            } catch (e: SocketTimeoutException) {
+                throw unreachable(peer, e)
             }
         }
     }
 
+    private fun unreachable(peer: PeerRow, cause: IOException) =
+        IOException("couldn't reach ${peer.name}. Both phones must be on the same Wi-Fi network.", cause)
+
+    /** Close the connection, and don't reconnect until the user asks or the peer is seen again. */
     fun disconnect(peer: PeerRow) {
+        held += peer.key
         connections[peer.key]?.close()
     }
 
@@ -271,11 +381,23 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
 
     /**
      * Take over a live connection. A peer has one at a time and the newest
-     * wins, which is safe because both sides have already proved themselves.
+     * wins, which is safe because both sides have already proved themselves,
+     * and replaces a connection the peer may have silently lost. The
+     * exception is two phones connecting to each other at once: both then keep
+     * the one the lower-ID phone opened.
      */
     private fun attach(connection: PeerConnection) {
         val key = connection.peerStatic.toHex()
+        val existing = connections[key]
+        val simultaneous = existing != null &&
+            SystemClock.elapsedRealtime() - (attachedAt[key] ?: 0) < SIMULTANEOUS_MS &&
+            openedByLower(existing) && !openedByLower(connection)
+        if ((key in held && !connection.outgoing) || simultaneous) {
+            connection.close()
+            return
+        }
         connections.put(key, connection)?.close()
+        attachedAt[key] = SystemClock.elapsedRealtime()
         _state.update { it.copy(connected = it.connected + key) }
         viewModelScope.launch {
             try {
@@ -300,6 +422,11 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+    }
+
+    private fun openedByLower(connection: PeerConnection): Boolean {
+        val own = ownPublicKey ?: return connection.outgoing
+        return connection.outgoing == lowerId(own, connection.peerStatic)
     }
 
     // ---------- helpers ----------
@@ -358,6 +485,26 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     companion object {
         /** Preferred session port, so a typed address keeps working. */
         const val DEFAULT_PORT = 47470
+
+        /** How long the higher-ID phone waits for the lower-ID one to connect. */
+        private const val ONE_WAY_GRACE_MS = 5_000L
+
+        /** Connections this close together count as both phones connecting at once. */
+        private const val SIMULTANEOUS_MS = 10_000L
+
+        private fun retryDelay(failures: Int): Long =
+            if (failures == 0) 0 else minOf(60_000L, 2_000L shl minOf(failures - 1, 5))
+
+        /** True if [own]'s device ID sorts before [peer]'s, as unsigned bytes. */
+        private fun lowerId(own: ByteArray, peer: ByteArray): Boolean {
+            val a = deviceId(own)
+            val b = deviceId(peer)
+            for (i in a.indices) {
+                val d = (a[i].toInt() and 0xff) - (b[i].toInt() and 0xff)
+                if (d != 0) return d < 0
+            }
+            return false
+        }
 
         /** Texts to show, across all chats, until there is a proper chat screen. */
         private const val SHOWN_MESSAGES = 500

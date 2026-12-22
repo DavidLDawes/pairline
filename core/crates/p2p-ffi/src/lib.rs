@@ -8,6 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use p2p_core::discovery;
 use p2p_core::framing;
 use p2p_core::keys::{self, StaticKeypair};
 use p2p_core::pairing::{self, PairingInvite};
@@ -94,6 +95,23 @@ pub fn generate_identity() -> R<Identity> {
 #[uniffi::export]
 pub fn device_id(public_key: Vec<u8>) -> R<Vec<u8>> {
     Ok(keys::device_id(&key32(&public_key, "public key")?).to_vec())
+}
+
+// ---------- discovery ----------
+
+/// The discovery window (10 minutes) a Unix time falls in.
+#[uniffi::export]
+pub fn discovery_window(unix_secs: u64) -> u64 {
+    discovery::window(unix_secs)
+}
+
+/// The 8-byte tag the phone with `sender_public_key` publishes, in `window`,
+/// for the peer it shares `pair_secret` with. Wipes its copy of the secret.
+#[uniffi::export]
+pub fn discovery_tag(pair_secret: Vec<u8>, sender_public_key: Vec<u8>, window: u64) -> R<Vec<u8>> {
+    let pair_secret = Zeroizing::new(pair_secret);
+    let secret = Zeroizing::new(key32(&pair_secret, "pair secret")?);
+    Ok(discovery::tag(&secret, &key32(&sender_public_key, "public key")?, window).to_vec())
 }
 
 // ---------- framing ----------

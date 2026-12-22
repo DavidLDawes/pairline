@@ -26,6 +26,9 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
 /** A paired device, without its secret. */
 class PairedPeer(val publicKey: ByteArray, val displayName: String)
 
+/** A paired device with its secret. Wipe [pairSecret] after use. */
+class PeerWithSecret(val publicKey: ByteArray, val pairSecret: ByteArray)
+
 /** A stored text. [id] rises in the order texts were stored on this phone. */
 class StoredMessage(
     val id: Long,
@@ -59,6 +62,10 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
         require(publicKey.size == KEY_LEN && pairSecret.size == KEY_LEN) { "keys must be $KEY_LEN bytes" }
         run { it.savePeer(PeerEntity(publicKey, pairSecret, displayName)) }
     }
+
+    /** Every paired device, oldest first, for discovery tags. Wipe the secrets after use. */
+    suspend fun peerSecrets(): List<PeerWithSecret> =
+        run { dao -> dao.peerSecrets().map { PeerWithSecret(it.publicKey, it.pairSecret) } }
 
     /** Wipe the result after use. */
     suspend fun findPairSecret(publicKey: ByteArray): ByteArray? = run { it.pairSecret(publicKey) }

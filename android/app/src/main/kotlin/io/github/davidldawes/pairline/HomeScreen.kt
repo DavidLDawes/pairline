@@ -147,10 +147,12 @@ private fun PeerSection(peer: PeerRow, state: UiState, model: PairlineViewModel)
         if (peer.key in state.connected) {
             Text("Connected")
         } else {
+            val seen = peer.key in state.nearby
+            Text(if (seen) "On this network" else "Not seen on this network")
             var address by rememberSaveable(peer.key) { mutableStateOf("") }
             val connecting = peer.key in state.connecting
             Field(address, { address = it }, "Address (ip:port)")
-            Button(onClick = { model.connect(peer, address) }, enabled = !connecting && address.isNotBlank()) {
+            Button(onClick = { model.connect(peer, address) }, enabled = !connecting && (seen || address.isNotBlank())) {
                 Text(if (connecting) "Connecting…" else "Connect")
             }
         }
