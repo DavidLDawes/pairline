@@ -1,3 +1,8 @@
 [bindings.kotlin]
 package_name = "io.github.davidldawes.pairline.core"
 cdylib_name = "pairline_core"
+# minSdk is 26, but the default bindings call Reference.reachabilityFence
+# (API 28; NoSuchMethodError on Android 8 at the first call on a Rust object)
+# and java.lang.ref.Cleaner (API 33). This uses a volatile write instead of
+# the fence and JNA's cleaner on every API level.
+java_8_compatible = true

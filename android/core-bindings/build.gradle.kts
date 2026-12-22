@@ -93,6 +93,8 @@ val uniffiBindgen by tasks.registering(Exec::class) {
     dependsOn(cargoHostBuild)
     workingDir = coreDir.asFile
     inputs.file(coreDir.file("target/debug/$hostLibName"))
+    // Generator settings: changing them alone doesn't rebuild the library.
+    inputs.file(coreDir.file("crates/p2p-ffi/uniffi.toml"))
     outputs.dir(generatedDir)
     commandLine(
         "cargo", "run", "-p", "p2p-ffi", "--features", "bindgen", "--bin", "uniffi-bindgen", "--",

@@ -31,11 +31,6 @@ block phone-to-phone traffic (`docs/design.md`, "Network quirks").
   not, and the joiner's error had gone before it was read. Pairing again
   worked. Find out what the joiner saw (perhaps log pairing failures without
   secrets), and consider how a host learns the joiner gave up.
-- `./gradlew lint` fails with `NewApi` errors in `core-bindings`: the generated
-  bindings call `Reference.reachabilityFence` (API 28) and `Cleaner` (API 33),
-  but minSdk is 26. Run the app on an API 26 emulator to see whether it really
-  breaks there, then fix or baseline them and add that module's lint to CI. CI
-  already lints `app`, `data` and `net`.
 - The `data` tests need a device, so CI doesn't run them. Consider an emulator
   job.
 - Run the new `session_payloads` fuzz target; it has only been compiled so far.

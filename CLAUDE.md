@@ -21,7 +21,7 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
   - `core-bindings` — Exec tasks run `cargo ndk` (→ `src/main/jniLibs`) and `uniffi-bindgen` (→ `src/main/kotlin/generated`) before `preBuild`; both outputs are git-ignored. Uses JNA (`@aar`).
   - `data` — `KeyWrapper` (Keystore AES-256-GCM, StrongBox if present), `IdentityStore`, `PairlineStore` (Room 3 on SQLCipher: peers, pair secrets, texts, files, outbox; use `PairlineStore.get`). Schemas are checked in under `data/schemas`; a schema change needs a version bump and a migration.
   - `net` — `FramedConnection` (TCP + core framing; cancelling closes the socket), `Pairing` (`hostPairing`/`joinPairing`), `PeerConnection` (sessions, acks, keep-alive, rekey), `FileExchange` (offers, chunks, resume; bytes in a `FileSpool` under `filesDir/files`), `SessionListener`, `lanAddresses`, `DiscoveryTags` and `LanDiscovery` (DNS-SD adverts with rotating tags). `HostPeer` (a test) stands in for a second phone; see "Real phone" below.
-- `.github/workflows/` — GitHub Actions: `rust.yml` (fmt, clippy, tests, cargo-deny) and `android.yml` (`net` tests and both debug flavours).
+- `.github/workflows/` — GitHub Actions: `rust.yml` (fmt, clippy, tests, cargo-deny, the Rust licence list) and `android.yml` (`net` and app tests, lint, both debug flavours).
 - `server/` — empty until phase 2.
 
 ## Commands
@@ -89,6 +89,7 @@ Done:
   - UniFFI's CLI is behind the `p2p-ffi` feature `bindgen`, so clap and the generator stay out of the Android library.
   - Noise test vectors: cacophony's (an independent Haskell implementation) for `Noise_XKpsk3` and `Noise_IKpsk2` with our suite, run through the same `NoiseParams` as the app (`p2p-core/src/noise_vectors.rs`). They match.
   - Closing with a reason (`Close`, `Unpair`) no longer races: sending and closing at once could reset the connection and lose the message when the other side's data was unread (reproduced about 1 in 10 over loopback). The sender now shuts down its output and waits up to 1 s for the other side, which closes as soon as it reads the message.
+- Android 8 (2026-12-22): the generated bindings called `Reference.reachabilityFence` (API 28), so on API 26–27 the app crashed with `NoSuchMethodError` at the first call on a Rust object (showing a pairing code). UniFFI's `java_8_compatible` (`p2p-ffi/uniffi.toml`) replaces it with a volatile write and uses JNA's cleaner on every API level; `core-bindings` lint is clean and now runs in CI. Checked on an API 26 emulator (`Api26_Phone`, Google APIs x86_64) against an API 37.1 one: pairing (Android 8 hosting), texts both ways, a 2 MiB file from Android 8 (SHA-256 matched), a background notification and the foreground service; the signed release build starts and shows a pairing code. No crashes. Not tried there: discovery (Android 8 resolves with the old API).
 - Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
 
 Not yet verified:

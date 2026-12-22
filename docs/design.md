@@ -184,7 +184,7 @@ NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off conne
 - NSD is buggier on older versions. Queue service resolves so only one runs at a time; I believe Android 13 and earlier reject concurrent resolves (verify). Test on older Samsung and Xiaomi builds.
 - Many older phones have no StrongBox; the TEE fallback covers them.
 - The Rust core ships its own crypto, so encryption behaves identically on every version.
-- Confirm that the pinned Compose and AndroidX versions still support minSdk 26.
+- The pinned Compose and AndroidX versions run on API 26: pairing, texts, files, notifications and the foreground service were checked on an Android 8 emulator. The UniFFI bindings needed `java_8_compatible`, because by default they call `Reference.reachabilityFence`, which is API 28.
 
 ## Phased roadmap
 
