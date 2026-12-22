@@ -17,3 +17,10 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Release builds (-PrustRelease=true, or any Gradle release task): smaller and
+# faster. Panics still unwind, so UniFFI turns a panic into an exception in
+# Kotlin; AGP strips the symbols when it packages the APK.
+[profile.release]
+lto = true
+codegen-units = 1

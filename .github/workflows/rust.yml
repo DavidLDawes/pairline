@@ -23,8 +23,32 @@ jobs:
         with:
           workspaces: core
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # --all-features includes uniffi-bindgen (feature bindgen).
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-features
+
+  # The app's About page lists the Rust crates' licences from a checked-in
+  # file; fail if a dependency change has left it out of date.
+  licenses:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      # Download first, then generate offline (--frozen), as locally: only the
+      # licence files packaged with each crate are read.
+      - run: cargo fetch --locked
+      - run: cargo about generate --frozen -m crates/p2p-ffi/Cargo.toml -o ../android/app/src/main/assets/rust-licenses.json about.hbs
+      - name: Check rust-licenses.json is current
+        run: |
+          git diff --exit-code -- ../android/app/src/main/assets/rust-licenses.json || {
+            echo "::error::Regenerate rust-licenses.json: see core/about.toml"
+            exit 1
+          }
 
   deny:
     runs-on: ubuntu-latest

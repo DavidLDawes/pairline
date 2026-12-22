@@ -43,14 +43,9 @@ block phone-to-phone traffic (`docs/design.md`, "Network quirks").
   good and bad light. So far a real phone has only shown a code, to an emulator
   scanning through a PC webcam.
 - Check hybrid handshake speed and app size on a real phone.
-- Add the official Noise test vectors, and an interop test against a second
-  Noise implementation (for example Go `flynn/noise`).
-- Show third-party licences in the app before any release, on the About
-  page, which names the main libraries but says the notices are still to
-  come. SQLCipher's BSD licence requires its notice.
-- Build and try a release (minified) APK. Only debug builds have been run.
-- Add a Gradle licence report for Android dependencies. `CONTRIBUTING.md`
-  says it's planned.
+- A release APK has only run on emulators; try one on a real phone.
+- The AboutLibraries plugin resolves the app's classpaths at configuration
+  time, which Gradle warns slows builds. Look again when it updates.
 - Optional: on the machine used before the hand-off, rustup is installed per user
   but the Windows SDK isn't, so Rust builds there fail to link. Add the SDK
   through the Visual Studio Installer, or uninstall rustup with

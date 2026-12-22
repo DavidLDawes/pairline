@@ -42,7 +42,11 @@ val coreDir = rootProject.layout.projectDirectory.dir("../core")
 val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 val generatedDir = layout.projectDirectory.dir("src/main/kotlin/generated")
 val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-val release = providers.gradleProperty("rustRelease").map { it.toBoolean() }.orElse(false)
+// A release build of the core for release tasks, a debug one otherwise;
+// -PrustRelease=true|false overrides. Debug and release variants share
+// jniLibs, so a run that builds both (plain `assemble`) gets a debug core.
+val release = providers.gradleProperty("rustRelease").map { it.toBoolean() }
+    .orElse(provider { gradle.startParameter.taskNames.any { "Release" in it } })
 val ndkDir = androidComponents.sdkComponents.ndkDirectory
 
 val cargoNdkBuild by tasks.registering(Exec::class) {
@@ -52,6 +56,7 @@ val cargoNdkBuild by tasks.registering(Exec::class) {
     inputs.dir(coreDir.dir("crates"))
     inputs.file(coreDir.file("Cargo.lock"))
     inputs.dir(rootProject.layout.projectDirectory.dir("../proto"))
+    inputs.property("rustRelease", release)
     outputs.dir(jniLibsDir)
     val args = mutableListOf("cargo", "ndk", "--platform", "26", "-o", jniLibsDir.asFile.absolutePath)
     abis.forEach { args += listOf("-t", it) }
@@ -78,7 +83,8 @@ val cargoHostBuild by tasks.registering(Exec::class) {
     workingDir = coreDir.asFile
     inputs.dir(coreDir.dir("crates"))
     outputs.file(coreDir.file("target/debug/$hostLibName"))
-    commandLine("cargo", "build", "-p", "p2p-ffi", "--lib")
+    // Same features as uniffiBindgen, so the two don't rebuild each other's library.
+    commandLine("cargo", "build", "-p", "p2p-ffi", "--features", "bindgen", "--lib")
 }
 
 val uniffiBindgen by tasks.registering(Exec::class) {
@@ -89,7 +95,7 @@ val uniffiBindgen by tasks.registering(Exec::class) {
     inputs.file(coreDir.file("target/debug/$hostLibName"))
     outputs.dir(generatedDir)
     commandLine(
-        "cargo", "run", "-p", "p2p-ffi", "--bin", "uniffi-bindgen", "--",
+        "cargo", "run", "-p", "p2p-ffi", "--features", "bindgen", "--bin", "uniffi-bindgen", "--",
         "generate", "--library", "target/debug/$hostLibName",
         "--language", "kotlin", "--no-format",
         "--out-dir", generatedDir.asFile.absolutePath,

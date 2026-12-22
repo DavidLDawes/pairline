@@ -12,6 +12,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -68,6 +69,11 @@ class PeerConnection private constructor(
     // Pings sent since the peer was last heard from.
     private val unanswered = AtomicInteger()
 
+    // Held by run, so that sayAndClose reads only when nothing else does;
+    // ended completes when run does.
+    private val reading = Mutex()
+    private val ended = CompletableDeferred<Unit>()
+
     /**
      * Read messages until the connection ends, which is always by exception:
      * [IOException] when it closes or the peer goes silent, [CoreException] on
@@ -75,17 +81,23 @@ class PeerConnection private constructor(
      * returns.
      */
     suspend fun run(keepAliveMs: Long = KEEP_ALIVE_MS, onEvent: suspend (PeerEvent) -> Unit): Nothing =
-        coroutineScope {
-            launch { keepAlive(keepAliveMs) }
-            first?.let { handle(it, onEvent) }
-            first = null
-            while (true) {
-                val message = openMessage(session, connection.receive())
-                unanswered.set(0)
-                handle(message, onEvent)
+        reading.withLock {
+            try {
+                coroutineScope {
+                    launch { keepAlive(keepAliveMs) }
+                    first?.let { handle(it, onEvent) }
+                    first = null
+                    while (true) {
+                        val message = openMessage(session, connection.receive())
+                        unanswered.set(0)
+                        handle(message, onEvent)
+                    }
+                    @Suppress("UNREACHABLE_CODE")
+                    error("unreachable")
+                }
+            } finally {
+                ended.complete(Unit)
             }
-            @Suppress("UNREACHABLE_CODE")
-            error("unreachable")
         }
 
     /**
@@ -116,8 +128,15 @@ class PeerConnection private constructor(
             }
             is Incoming.Ack -> onEvent(PeerEvent.Delivered(message.messageIds))
             is Incoming.Ping -> send { it.sealPong(message.nonce) }
-            is Incoming.Close -> throw ClosedByPeer(message.reason)
-            Incoming.Unpair -> throw ClosedByPeer(UNPAIRED)
+            // The other phone is waiting for this end to close (see sayAndClose).
+            is Incoming.Close -> {
+                close()
+                throw ClosedByPeer(message.reason)
+            }
+            Incoming.Unpair -> {
+                close()
+                throw ClosedByPeer(UNPAIRED)
+            }
             is Incoming.FileOffer, is Incoming.FileAccept, is Incoming.FileReject,
             is Incoming.FileChunk, is Incoming.FileDone,
             -> onEvent(PeerEvent.File(message))
@@ -125,7 +144,9 @@ class PeerConnection private constructor(
         }
     }
 
-    internal suspend fun send(seal: (SecureSession) -> ByteArray) = sending.withLock {
+    internal suspend fun send(seal: (SecureSession) -> ByteArray) = sending.withLock { sendLocked(seal) }
+
+    private suspend fun sendLocked(seal: (SecureSession) -> ByteArray) {
         if (session.shouldRekey()) connection.send(session.sealRekey())
         connection.send(withContext(Dispatchers.Default) { seal(session) })
     }
@@ -138,10 +159,31 @@ class PeerConnection private constructor(
     /** Tell the other phone this one deleted the pairing, then close. */
     suspend fun unpair() = sayAndClose { it.sealUnpair() }
 
-    /** Closing matters more than being heard: a dead or busy connection still closes, soon. */
+    /**
+     * Send a last message, stop sending, and wait for the other phone to close
+     * before closing: closing at once could reset the connection and lose that
+     * message (see [FramedConnection.drain]). Closing matters more than being
+     * heard: a dead or busy connection still closes, soon.
+     */
     private suspend fun sayAndClose(seal: (SecureSession) -> ByteArray) {
         try {
-            withTimeoutOrNull(GOODBYE_TIMEOUT_MS) { send(seal) }
+            withTimeoutOrNull(GOODBYE_TIMEOUT_MS) {
+                sending.withLock {
+                    sendLocked(seal)
+                    connection.shutdownOutput()
+                }
+                // Whoever is reading sees the other phone close: run, if it is
+                // going, or else this.
+                if (reading.tryLock()) {
+                    try {
+                        connection.drain()
+                    } finally {
+                        reading.unlock()
+                    }
+                } else {
+                    ended.await()
+                }
+            }
         } catch (_: IOException) {
         } finally {
             close()

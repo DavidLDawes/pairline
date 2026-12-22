@@ -1,0 +1,6 @@
+{
+  "hash": "LGPL-2.1-or-later",
+  "name": "Apache License 2.0 or LGPL 2.1 or later",
+  "url": "https://github.com/java-native-access/jna/blob/master/LICENSE",
+  "content": "Java Native Access (JNA) is licensed under the LGPL, version 2.1 or later, or the Apache License, version 2.0. You can freely decide which license you want to apply.\n\nPairline uses JNA under the Apache License 2.0.\n"
+}

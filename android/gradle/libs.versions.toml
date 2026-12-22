@@ -5,6 +5,7 @@ agp = "9.1.1"
 # native libraries to 16 KB pages by default.
 ndk = "30.0.16248370"
 kotlin = "2.3.20"
+aboutLibraries = "15.3.0"
 composeBom = "2026.12.00"
 activityCompose = "1.13.1"
 coreKtx = "1.20.0"
@@ -59,3 +60,4 @@ android-library = { id = "com.android.library", version.ref = "agp" }
 ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+aboutlibraries = { id = "com.mikepenz.aboutlibraries.plugin.android", version.ref = "aboutLibraries" }

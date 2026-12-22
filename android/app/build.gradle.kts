@@ -4,7 +4,44 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     // Navigation 3 saves the back stack by serialising its keys.
     alias(libs.plugins.kotlin.serialization)
+    // Lists the Android libraries and their licences for the About page.
+    alias(libs.plugins.aboutlibraries)
 }
+
+aboutLibraries {
+    // No network at build time: names, versions and licences come from the
+    // libraries' Maven POMs, licence texts and corrections from aboutlibraries/.
+    offlineMode = true
+    collect {
+        configPath = file("aboutlibraries")
+    }
+    export {
+        excludeFields.addAll("developers", "funding", "scm", "description")
+    }
+    license {
+        // Apache-2.0 anywhere; any other licence only for the library named
+        // here, whose text is in aboutlibraries/licenses under the same key.
+        // Anything new fails the build: check it is compatible with MPL-2.0
+        // and add its text.
+        strictMode = com.mikepenz.aboutlibraries.plugin.StrictMode.FAIL
+        allowedLicenses.add("Apache-2.0")
+        allowedLicensesMap = mapOf(
+            "MIT" to listOf("org.checkerframework:checker-qual"),
+            // libyuv, inside CameraX's native image library.
+            "BSD-3-Clause" to listOf("androidx.camera:camera-core"),
+            // JNA is Apache-2.0 or LGPL-2.1-or-later; Pairline takes Apache-2.0.
+            "LGPL-2.1-or-later" to listOf("net.java.dev.jna:jna"),
+            // SQLCipher's own BSD-style licence: its POM gives only a URL, so
+            // the key is the name set in aboutlibraries/licenses/sqlcipher.json.
+            "SQLCipher licence (BSD-style)" to listOf("net.zetetic:sqlcipher-android"),
+        )
+    }
+}
+
+// Release signing comes from outside the repository: set these four in
+// ~/.gradle/gradle.properties or pass them with -P. Without pairline.keystore,
+// release APKs come out unsigned, as F-Droid builds them.
+val releaseKeystore = providers.gradleProperty("pairline.keystore")
 
 android {
     namespace = "io.github.davidldawes.pairline"
@@ -37,11 +74,31 @@ android {
         }
     }
 
+    signingConfigs {
+        if (releaseKeystore.isPresent) {
+            create("release") {
+                storeFile = file(releaseKeystore.get())
+                storePassword = providers.gradleProperty("pairline.keystore.password").get()
+                keyAlias = providers.gradleProperty("pairline.key.alias").get()
+                keyPassword = providers.gradleProperty("pairline.key.password").get()
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("release")
         }
+    }
+
+    // The dependency list AGP adds to APKs is encrypted with Google's key;
+    // F-Droid refuses APKs that carry it. App bundles (Play) keep it.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = true
     }
 
     compileOptions {

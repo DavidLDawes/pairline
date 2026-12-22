@@ -55,7 +55,7 @@ pub const REKEY_AFTER_MESSAGES: u64 = 1 << 20;
 /// ...or this many plaintext bytes, whichever comes first.
 pub const REKEY_AFTER_BYTES: u64 = 1 << 30;
 
-fn pattern() -> Result<snow::params::NoiseParams> {
+pub(crate) fn pattern() -> Result<snow::params::NoiseParams> {
     format!("Noise_IKpsk2_{SUITE}").parse().map_err(Error::Noise)
 }
 

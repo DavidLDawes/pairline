@@ -1,0 +1,14 @@
+{{!-- SPDX-License-Identifier: MPL-2.0 --}}
+{{!-- The Rust core's licence notices, for the app's About page. See about.toml. --}}
+{
+  "licenses": [
+{{#each licenses}}
+    {
+      "id": {{json id}},
+      "name": {{json name}},
+      "usedBy": [{{#each used_by}}{{json crate.name}}{{#unless @last}}, {{/unless}}{{/each}}],
+      "text": {{json text}}
+    }{{#unless @last}},{{/unless}}
+{{/each}}
+  ]
+}
