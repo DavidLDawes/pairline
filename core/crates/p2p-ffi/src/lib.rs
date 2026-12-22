@@ -394,9 +394,12 @@ pub enum Incoming {
         nonce: u64,
     },
     Rekey,
+    /// The other phone is closing the session; see `docs/protocol.md` for the reasons.
     Close {
         reason: String,
     },
+    /// The other phone has deleted the pairing; it closes the session next.
+    Unpair,
     /// Checked against the limits in `p2p_core::files`, like every file message.
     FileOffer {
         offer_id: Vec<u8>,
@@ -422,7 +425,7 @@ pub enum Incoming {
     FileDone {
         offer_id: Vec<u8>,
     },
-    /// Messages not yet handled by these bindings (unpair, ...).
+    /// Messages that have no place in a session (`Hello`, `PairDecision`).
     Other,
 }
 
@@ -441,6 +444,7 @@ impl From<Envelope> for Incoming {
             Some(Body::Pong(p)) => Self::Pong { nonce: p.nonce },
             Some(Body::Rekey(_)) => Self::Rekey,
             Some(Body::Close(c)) => Self::Close { reason: c.reason },
+            Some(Body::Unpair(_)) => Self::Unpair,
             Some(Body::FileOffer(o)) => Self::FileOffer {
                 offer_id: o.offer_id,
                 name: o.name,
@@ -597,6 +601,19 @@ impl SecureSession {
         self.seal(Body::Rekey(proto::Rekey {}))
     }
 
+    /// Send this, then close. `reason` is at most 255 bytes
+    /// (`p2p_core::session::MAX_CLOSE_REASON_BYTES`).
+    pub fn seal_close(&self, reason: String) -> R<Vec<u8>> {
+        let body = Body::Close(proto::Close { reason });
+        session::check(&body)?;
+        self.seal(body)
+    }
+
+    /// This phone has deleted the pairing. Send this, then close.
+    pub fn seal_unpair(&self) -> R<Vec<u8>> {
+        self.seal(Body::Unpair(proto::Unpair {}))
+    }
+
     pub fn seal_file_offer(
         &self,
         offer_id: Vec<u8>,
@@ -640,12 +657,12 @@ impl SecureSession {
         self.inner.lock().expect("poisoned").should_rekey()
     }
 
-    /// Decrypt one received frame payload. A file message outside the limits
-    /// is an error, like any other malformed message.
+    /// Decrypt one received frame payload. A message outside the limits
+    /// (`p2p_core::session::check`) is an error, like any other malformed one.
     pub fn open(&self, ciphertext: Vec<u8>) -> R<Incoming> {
         let envelope = self.inner.lock().expect("poisoned").open(&ciphertext)?;
         if let Some(body) = &envelope.body {
-            files::check(body)?;
+            session::check(body)?;
         }
         Ok(envelope.into())
     }

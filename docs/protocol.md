@@ -190,6 +190,21 @@ the sender sends `Envelope { rekey: {} }` and then rotates its outgoing key
 (Noise `Rekey()`); the receiver rotates its incoming key right after reading
 that envelope.
 
+**Closing on purpose:** a side that ends a session for a reason the other's
+user should know sends `Close { reason }` (at most 255 bytes of UTF-8; longer
+is malformed) and then closes the socket. The one reason so far is
+`disconnected`: its user tapped Disconnect. It won't reconnect, and answers
+the other phone's connections with the same `Close`, until it stops seeing that
+phone on the network or its user connects. A receiver of `disconnected` stops
+trying to connect on its own until the same happens on its side.
+
+**Unpair:** a side whose user deletes the pairing sends `Unpair {}` and closes.
+It has already forgotten the peer, so later connections from it fail as from an
+unknown phone. The receiver wipes its copy of the pair secret and stops
+advertising for that peer, but keeps the chat; pairing again (a new QR
+pairing) restores it. A phone that unpairs while not connected tells no one:
+the other phone simply can't connect any more.
+
 ## Files
 
 A file moves as an offer, then chunks, over an ordinary session. Every file
@@ -254,4 +269,5 @@ the host's `PairDecision`. Pairing v3 and session v2 added ML-KEM-1024 to the
 PSK. Stored peers and pair secrets from pairing v2 still work. File transfer
 added `FileOffer.sent_at_ms` and began using the file messages, without a
 prologue change: an older build ignores file messages, so a file offered to
-it stays waiting.
+it stays waiting. `Close` reasons and `Unpair` came into use the same way: an
+older build treats any `Close` as a plain close and ignores `Unpair`.

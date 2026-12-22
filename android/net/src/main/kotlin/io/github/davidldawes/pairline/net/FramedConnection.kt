@@ -53,11 +53,16 @@ class FramedConnection(private val socket: Socket) : Closeable {
     }
 
     companion object {
-        /** Connect to a peer, e.g. an address from an invite. */
-        suspend fun connect(endpoint: Endpoint, timeoutMs: Int = 5_000): FramedConnection {
+        /** Connect to a peer, e.g. an address from an invite, over the network [binder] picks. */
+        suspend fun connect(
+            endpoint: Endpoint,
+            timeoutMs: Int = 5_000,
+            binder: SocketBinder = SocketBinder.ANY,
+        ): FramedConnection {
             val socket = Socket()
             try {
                 blockingIo(socket) {
+                    binder.bind(socket, endpoint)
                     socket.tcpNoDelay = true
                     socket.connect(InetSocketAddress(endpoint.host, endpoint.port), timeoutMs)
                 }

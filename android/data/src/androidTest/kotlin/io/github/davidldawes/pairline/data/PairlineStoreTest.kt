@@ -105,6 +105,41 @@ class PairlineStoreTest {
     }
 
     @Test
+    fun renamingUnpairingAndDeleting() = runBlocking {
+        store.savePeer(ann, secret, "Ann")
+        store.savePeer(bob, secret, "Bob")
+        store.addReceived(ann, id(1), "from Ann", 1)
+        store.queueFile(ann, id(2), "photo.png", 10, "image/png", ByteArray(32), 2)
+        store.addReceived(bob, id(3), "from Bob", 3)
+
+        // A nickname shows instead of the phone's own name, also after pairing again.
+        store.setNickname(ann, "Mum")
+        store.savePeer(ann, secret, "Ann's phone")
+        assertEquals(setOf("Mum", "Bob"), store.conversations().first().map { it.displayName }.toSet())
+        store.setNickname(ann, null)
+        assertEquals("Ann's phone", store.peers().first().first().displayName)
+
+        // Unpaired by the other phone: the chat stays, nothing can connect.
+        store.markUnpaired(bob)
+        assertNull(store.pairSecret(bob))
+        assertEquals(listOf(ann.toList()), store.peerSecrets().map { it.publicKey.toList() })
+        assertEquals(listOf("Ann's phone"), store.peers().first().map { it.displayName })
+        assertTrue(store.conversations().first().single { it.displayName == "Bob" }.unpaired)
+        assertEquals(listOf("from Bob"), store.messagesWith(bob, 10).first().map { it.body })
+        // Pairing again restores it.
+        store.savePeer(bob, secret, "Bob")
+        assertArrayEquals(secret, store.pairSecret(bob))
+        assertFalse(store.conversations().first().single { it.displayName == "Bob" }.unpaired)
+
+        // Deleting takes the peer, its texts and files, and names the files.
+        val files = store.deletePeer(ann)
+        assertEquals(listOf(id(2).toList()), files.map { it.toList() })
+        assertNull(store.pairSecret(ann))
+        assertEquals(listOf("Bob"), store.conversations().first().map { it.displayName })
+        assertEquals(listOf("from Bob"), bodies())
+    }
+
+    @Test
     fun conversationsShowTheNewestTextAndUnreadCount() = runBlocking {
         store.savePeer(ann, secret, "Ann")
         store.savePeer(bob, secret, "Bob")

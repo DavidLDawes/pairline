@@ -174,7 +174,7 @@ NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off conne
 **Network quirks**
 
 - **Client isolation** on guest, hotel and many office networks blocks phone-to-phone traffic. Detect it as a pairing timeout and offer **Use my hotspot**: A starts `LocalOnlyHotspot`, and the QR also carries the SSID and password so B joins with `WifiNetworkSpecifier`. This likely needs `NEARBY_WIFI_DEVICES` (verify).
-- **Several networks:** bind sockets to the Wi-Fi `Network` (`Network.bindSocket`) so traffic never leaks to mobile data. Detect VPNs that capture LAN traffic and tell the user.
+- **Several networks:** outgoing connections (sessions and pairing) are bound to a Wi-Fi or Ethernet `Network` (`Network.bindSocket`, in `LocalNetworks`), preferring the one with a route to the address, so traffic never leaks to mobile data; with neither, connecting fails with "this phone isn't on Wi-Fi". Still to do: detect VPNs that capture LAN traffic and tell the user.
 - **Addresses change:** the QR lists all current addresses (IPv4 and IPv6 non-link-local); reconnects always rediscover via NSD, never reuse stored IPs.
 - **NSD reliability** varies by vendor. Add a manual retry, and fall back to scanning a fresh QR, which carries the address.
 

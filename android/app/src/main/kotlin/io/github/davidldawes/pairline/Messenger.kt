@@ -32,6 +32,8 @@ import io.github.davidldawes.pairline.net.PeerSecret
 import io.github.davidldawes.pairline.net.SessionListener
 import io.github.davidldawes.pairline.net.discoveryWindows
 import io.github.davidldawes.pairline.net.hostPairing
+import io.github.davidldawes.pairline.net.ClosedByPeer
+import io.github.davidldawes.pairline.net.LocalNetworks
 import io.github.davidldawes.pairline.net.joinPairing
 import io.github.davidldawes.pairline.net.lanAddresses
 import io.github.davidldawes.pairline.net.newMessageId
@@ -79,6 +81,10 @@ data class PeerRow(
     val unread: Int = 0,
     /** Files from this phone are accepted without asking. */
     val autoAcceptFiles: Boolean = false,
+    /** The name to offer when renaming: [name] without a device ID added to tell two apart. */
+    val plainName: String = name,
+    /** That phone deleted the pairing; the chat can be read but not continued. */
+    val unpaired: Boolean = false,
 )
 
 /**
@@ -133,11 +139,15 @@ data class UiState(
     val port: Int? = null,
     /** Newest conversation first. */
     val peers: List<PeerRow> = emptyList(),
+    /** [peers] has been read from the database at least once. */
+    val peersLoaded: Boolean = false,
     val pairing: PairingState = PairingState.Idle,
     val connecting: Set<String> = emptySet(),
     val connected: Set<String> = emptySet(),
     /** Paired phones seen on this network. */
     val nearby: Set<String> = emptySet(),
+    /** Phones whose users disconnected from this one; not tried until they are seen again or the user connects. */
+    val refusedBy: Set<String> = emptySet(),
     val notice: String? = null,
     /** A phone just paired, whose chat should open; see [Messenger.openedPaired]. */
     val justPaired: String? = null,
@@ -174,6 +184,12 @@ class Messenger private constructor(private val application: Application) {
     /** The app is on screen, and which chat, if any. */
     private var onScreen = false
     private var openChat: String? = null
+
+    /** Outgoing connections go only over Wi-Fi or Ethernet. */
+    private val networks = LocalNetworks(application)
+
+    /** When the user last asked to connect to each peer, to tell them if it refuses. */
+    private val askedAt = mutableMapOf<String, Long>()
 
     /** The file exchange on each live connection, by peer. */
     private val exchanges = mutableMapOf<String, FileExchange>()
@@ -216,10 +232,10 @@ class Messenger private constructor(private val application: Application) {
                     val name = if (it.displayName in shared) "${it.displayName} ($id)" else it.displayName
                     PeerRow(
                         it.publicKey.toHex(), name, id, it.lastBody, it.lastOutgoing, it.lastAtMs, it.lastFile,
-                        it.unread, it.autoAcceptFiles,
+                        it.unread, it.autoAcceptFiles, it.displayName, it.unpaired,
                     )
                 }
-                _state.update { it.copy(peers = peers) }
+                _state.update { it.copy(peers = peers, peersLoaded = true) }
             }
         }
     }
@@ -257,7 +273,12 @@ class Messenger private constructor(private val application: Application) {
     /** Close every connection, and don't reconnect until the user asks or the peers are seen again. */
     fun disconnectAll() {
         held += connections.keys
-        connections.values.toList().forEach { it.close() }
+        connections.values.toList().forEach { leave(it) }
+    }
+
+    /** Close, telling the other phone this one's user disconnected, so it stops trying. */
+    private fun leave(connection: PeerConnection) {
+        scope.launch { connection.leave(PeerConnection.DISCONNECTED) }
     }
 
     /** Tell the user about something new from [peer], unless its chat is on screen. */
@@ -308,7 +329,7 @@ class Messenger private constructor(private val application: Application) {
 
     private fun onNearby(found: List<Nearby>) {
         nearby = found.associate { it.publicKey.toHex() to it.endpoints }
-        _state.update { it.copy(nearby = nearby.keys) }
+        _state.update { it.copy(nearby = nearby.keys, refusedBy = it.refusedBy intersect nearby.keys) }
         held.retainAll(nearby.keys)
         autoConnects.entries.removeAll { (key, job) -> (key !in nearby).also { gone -> if (gone) job.cancel() } }
         for (key in nearby.keys) {
@@ -327,13 +348,13 @@ class Messenger private constructor(private val application: Application) {
         var failures = 0
         while (true) {
             state.first { key !in it.connected && key !in it.connecting }
-            if (key in held) {
+            if (key in held || key in state.value.refusedBy) {
                 delay(1_000)
                 continue
             }
             delay(retryDelay(failures) + if (goFirst) 0 else ONE_WAY_GRACE_MS)
             val now = state.value
-            if (key in held || key in now.connected || key in now.connecting) continue
+            if (key in held || key in now.refusedBy || key in now.connected || key in now.connecting) continue
             val endpoints = nearby[key] ?: return
             failures = if (tryOpen(key, endpoints)) 0 else failures + 1
         }
@@ -355,7 +376,7 @@ class Messenger private constructor(private val application: Application) {
             val publicKey = key.hexToBytes()
             val secret = store.findPairSecret(publicKey) ?: throw IOException("this phone is no longer paired")
             try {
-                attach(PeerConnection.open(endpoints, device, publicKey, secret))
+                attach(PeerConnection.open(endpoints, device, publicKey, secret, networks))
             } finally {
                 secret.fill(0)
             }
@@ -416,6 +437,7 @@ class Messenger private constructor(private val application: Application) {
                 setPairing(PairingState.Waiting(cleanName(it.hello.displayName), it.checkCode))
             },
             save = ::save,
+            binder = networks,
         )
     }
 
@@ -582,6 +604,8 @@ class Messenger private constructor(private val application: Application) {
         if (peer.key in state.value.connecting) return
         dismissNotice()
         held -= peer.key
+        askedAt[peer.key] = SystemClock.elapsedRealtime()
+        _state.update { it.copy(refusedBy = it.refusedBy - peer.key) }
         attempt("Could not connect") {
             val endpoints = if (address.isBlank()) {
                 nearby[peer.key] ?: throw IOException(
@@ -606,7 +630,28 @@ class Messenger private constructor(private val application: Application) {
     /** Close the connection, and don't reconnect until the user asks or the peer is seen again. */
     fun disconnect(peer: PeerRow) {
         held += peer.key
-        connections[peer.key]?.close()
+        connections[peer.key]?.let(::leave)
+    }
+
+    /** Show [peer] as [name]; a blank name goes back to the name it gave when pairing. */
+    fun rename(peer: PeerRow, name: String) = attempt("Could not rename") {
+        val nickname = if (name.isBlank()) null else cleanName(name)
+        store.setNickname(peer.key.hexToBytes(), nickname)
+    }
+
+    /**
+     * Delete [peer] and everything shared with it: the pairing, texts and
+     * files. If it is connected, it is told first; otherwise it just can't
+     * connect any more.
+     */
+    fun unpair(peer: PeerRow) = attempt("Could not unpair") {
+        val key = peer.key
+        held -= key
+        autoConnects.remove(key)?.cancel()
+        connections[key]?.unpair()
+        val files = store.deletePeer(key.hexToBytes())
+        withContext(Dispatchers.IO) { files.forEach(spool::delete) }
+        notifications.clear(key)
     }
 
     /** Queue a text. It goes out now if the peer is connected, or else once it is. False if it is too long. */
@@ -656,13 +701,17 @@ class Messenger private constructor(private val application: Application) {
         val simultaneous = existing != null &&
             SystemClock.elapsedRealtime() - (attachedAt[key] ?: 0) < SIMULTANEOUS_MS &&
             openedByLower(existing) && !openedByLower(connection)
-        if ((key in held && !connection.outgoing) || simultaneous) {
+        if (key in held && !connection.outgoing) {
+            leave(connection)
+            return
+        }
+        if (simultaneous) {
             connection.close()
             return
         }
         connections.put(key, connection)?.close()
         attachedAt[key] = SystemClock.elapsedRealtime()
-        _state.update { it.copy(connected = it.connected + key) }
+        _state.update { it.copy(connected = it.connected + key, refusedBy = it.refusedBy - key) }
         scope.launch {
             try {
                 coroutineScope {
@@ -686,6 +735,8 @@ class Messenger private constructor(private val application: Application) {
                         if (exchanges[key] === files) exchanges.remove(key)
                     }
                 }
+            } catch (e: ClosedByPeer) {
+                closedByPeer(key, e.reason)
             } catch (_: IOException) {
             } catch (_: CoreException) {
             } finally {
@@ -750,6 +801,22 @@ class Messenger private constructor(private val application: Application) {
      * Keep a name short and printable: the other phone picks its own, and ours
      * has to fit in a QR code that is easy to scan.
      */
+    /** The other phone ended the session on purpose; see [PeerConnection.DISCONNECTED] and [PeerConnection.UNPAIRED]. */
+    private suspend fun closedByPeer(key: String, reason: String) {
+        val name = state.value.peers.find { it.key == key }?.name ?: "The other phone"
+        when (reason) {
+            PeerConnection.UNPAIRED -> {
+                store.markUnpaired(key.hexToBytes())
+                notify("$name unpaired from this phone. The chat stays here; pair again to keep talking.")
+            }
+            PeerConnection.DISCONNECTED -> {
+                _state.update { it.copy(refusedBy = it.refusedBy + key) }
+                val asked = askedAt[key]?.let { SystemClock.elapsedRealtime() - it < ASKED_RECENTLY_MS } == true
+                if (asked) notify("$name is disconnected from this phone. Connect from $name to talk again.")
+            }
+        }
+    }
+
     private fun cleanName(name: String): String = name
         .filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }
         .trim().take(40)
@@ -757,6 +824,9 @@ class Messenger private constructor(private val application: Application) {
         .ifEmpty { "Unnamed phone" }
 
     companion object {
+        /** A refusal this soon after the user tapped Connect is reported to them. */
+        private const val ASKED_RECENTLY_MS = 15_000L
+
         /** Preferred session port, so a typed address keeps working. */
         const val DEFAULT_PORT = 47470
 

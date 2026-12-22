@@ -39,6 +39,8 @@ class Conversation(
     val unread: Int,
     /** Files from this peer are accepted without asking. */
     val autoAcceptFiles: Boolean,
+    /** The other phone deleted the pairing: the chat can be read, but not continued without pairing again. */
+    val unpaired: Boolean,
 )
 
 /** A paired device with its secret. Wipe [pairSecret] after use. */
@@ -105,7 +107,7 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
             rows.map {
                 Conversation(
                     it.publicKey, it.displayName, it.lastBody, it.lastOutgoing == true, it.lastAtMs,
-                    it.lastFile == true, it.unread, it.autoAcceptFiles,
+                    it.lastFile == true, it.unread, it.autoAcceptFiles, it.unpaired,
                 )
             }
         }
@@ -154,6 +156,18 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
             ),
         )
     }
+
+    /** Show [peer] as [nickname], or by the name it gave at pairing if null. */
+    suspend fun setNickname(peer: ByteArray, nickname: String?) = run { it.setNickname(peer, nickname) }
+
+    /** The other phone deleted the pairing: wipe its secret, keep the chat. Pairing again restores it. */
+    suspend fun markUnpaired(peer: ByteArray) = run { it.markUnpaired(peer) }
+
+    /**
+     * Delete [peer], its secret and all its texts and files. Returns the IDs
+     * of its files, whose stored bytes the caller deletes.
+     */
+    suspend fun deletePeer(peer: ByteArray): List<ByteArray> = run { it.deletePeer(peer) }
 
     /** Accept files from [peer] without asking, or ask each time. */
     suspend fun setAutoAcceptFiles(peer: ByteArray, on: Boolean) = run { it.setAutoAcceptFiles(peer, on) }

@@ -36,6 +36,20 @@ const MAX_NOISE_MSG: usize = 65_535;
 /// Largest encoded `Envelope` that fits in one transport message.
 pub const MAX_PLAINTEXT: usize = MAX_NOISE_MSG - TAG_LEN;
 
+/// Longest `Close` reason, in UTF-8 bytes.
+pub const MAX_CLOSE_REASON_BYTES: usize = 255;
+
+/// Check a received session message against its limits: file messages (see
+/// [`crate::files::check`]) and the `Close` reason. Other messages pass.
+pub fn check(body: &Body) -> Result<()> {
+    if let Body::Close(c) = body
+        && c.reason.len() > MAX_CLOSE_REASON_BYTES
+    {
+        return Err(Error::Malformed("close reason too long"));
+    }
+    crate::files::check(body)
+}
+
 /// Send a `Rekey` after this many messages in one direction...
 pub const REKEY_AFTER_MESSAGES: u64 = 1 << 20;
 /// ...or this many plaintext bytes, whichever comes first.
@@ -203,6 +217,25 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn close_reasons_are_limited() {
+        use crate::proto::{Close, Unpair};
+        let close = |n: usize| Body::Close(Close { reason: "x".repeat(n) });
+        assert!(check(&close(MAX_CLOSE_REASON_BYTES)).is_ok());
+        assert!(matches!(
+            check(&close(MAX_CLOSE_REASON_BYTES + 1)),
+            Err(Error::Malformed(_))
+        ));
+        assert!(check(&Body::Unpair(Unpair {})).is_ok());
+        // File messages are still checked.
+        let reject = Body::FileReject(crate::proto::FileReject {
+            offer_id: vec![0; 3],
+            reason: String::new(),
+        });
+        assert!(check(&reject).is_err());
+    }
+
     use super::*;
     use crate::proto::{Rekey, Text};
 
