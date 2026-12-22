@@ -27,12 +27,29 @@ class FileOffer(
     val sentAtMs: Long,
 )
 
+/** Where an incoming file stands with the app. */
+enum class OfferStatus {
+    /** Accepted: take it, or the rest of it. */
+    ACCEPTED,
+
+    /** Stored whole already. */
+    COMPLETE,
+
+    /** The user hasn't answered yet; see [FileExchange.approved]. */
+    AWAITING,
+    DECLINED,
+}
+
 /** What the app has stored about an incoming file. */
-class StoredIncoming(val size: Long, val hash: ByteArray, val complete: Boolean)
+class StoredIncoming(val size: Long, val hash: ByteArray, val status: OfferStatus)
 
 /** The app's record of files, in its database. The bytes live in a [FileSpool]. */
 interface FileLedger {
-    /** Record an incoming offer unless one with its ID is stored; return what is stored. A failed one starts again. */
+    /**
+     * Record an incoming offer unless one with its ID is stored; return what
+     * is stored. A new one is accepted or awaits the user, as the app decides.
+     * A failed one starts again.
+     */
     suspend fun offered(peer: ByteArray, offer: FileOffer): StoredIncoming
 
     /** An incoming file is complete and checked. */
@@ -121,6 +138,7 @@ class FileExchange(
     }
 
     private val receiving = ConcurrentHashMap<String, Receiving>()
+    private val awaiting = ConcurrentHashMap<String, FileOffer>()
     private val sending = ConcurrentHashMap<String, Job>()
 
     // One outgoing file at a time; texts still go out between its chunks.
@@ -145,8 +163,19 @@ class FileExchange(
         }
     }
 
+    /** The user accepted a file offered on this connection: ask for it. */
+    suspend fun approved(id: ByteArray) {
+        awaiting.remove(id.toHex())?.let { accept(it) }
+    }
+
+    /** The user declined a file offered on this connection. */
+    suspend fun declined(id: ByteArray) {
+        if (awaiting.remove(id.toHex()) != null) reject(id, "declined")
+    }
+
     /** The connection has ended: report every transfer as stopped. */
     fun stopped() {
+        awaiting.clear()
         (receiving.keys + sending.keys).forEach { onProgress(it, null) }
         receiving.values.forEach { it.close() }
         receiving.clear()
@@ -162,7 +191,16 @@ class FileExchange(
         if (stored.size != offer.size || !stored.hash.contentEquals(offer.hash)) {
             return reject(offer.id, "a different file was already sent with this ID")
         }
-        if (stored.complete) return connection.send { it.sealAck(listOf(offer.id)) }
+        when (stored.status) {
+            OfferStatus.COMPLETE -> connection.send { it.sealAck(listOf(offer.id)) }
+            OfferStatus.DECLINED -> reject(offer.id, "declined")
+            OfferStatus.AWAITING -> awaiting[offer.id.toHex()] = offer
+            OfferStatus.ACCEPTED -> accept(offer)
+        }
+    }
+
+    /** Ask for the file from what is already here, if there is room for the rest. */
+    private suspend fun accept(offer: FileOffer) {
         val (have, free) = withContext(Dispatchers.IO) {
             val partial = spool.partial(offer.id)
             if (partial.length() > offer.size) partial.delete()

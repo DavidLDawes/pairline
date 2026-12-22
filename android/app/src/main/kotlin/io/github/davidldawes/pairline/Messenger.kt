@@ -7,8 +7,6 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import io.github.davidldawes.pairline.core.CoreException
 import io.github.davidldawes.pairline.core.Identity
 import io.github.davidldawes.pairline.core.PeerHello
@@ -22,6 +20,7 @@ import io.github.davidldawes.pairline.net.FileExchange
 import io.github.davidldawes.pairline.net.FileLedger
 import io.github.davidldawes.pairline.net.FileOffer
 import io.github.davidldawes.pairline.net.FileSpool
+import io.github.davidldawes.pairline.net.OfferStatus
 import io.github.davidldawes.pairline.net.StoredIncoming
 import io.github.davidldawes.pairline.net.LanDiscovery
 import io.github.davidldawes.pairline.net.LocalDevice
@@ -43,7 +42,10 @@ import java.io.IOException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.security.GeneralSecurityException
+import android.content.Context
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -53,6 +55,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -74,11 +77,17 @@ data class PeerRow(
     /** The newest message is a file, and [lastBody] its name. */
     val lastFile: Boolean = false,
     val unread: Int = 0,
+    /** Files from this phone are accepted without asking. */
+    val autoAcceptFiles: Boolean = false,
 )
 
-/** One text or file. [id] rises in the order they were stored on this phone. [body] is a file's name. */
+/**
+ * One text or file. [id] rises in the order they were stored on this phone;
+ * [messageId] is the sender's ID, in hex. [body] is a file's name.
+ */
 data class ChatLine(
     val id: Long,
+    val messageId: String,
     val body: String,
     val mine: Boolean,
     val delivered: Boolean,
@@ -130,12 +139,20 @@ data class UiState(
     /** Paired phones seen on this network. */
     val nearby: Set<String> = emptySet(),
     val notice: String? = null,
-    /** A phone just paired, whose chat should open; see [PairlineViewModel.openedPaired]. */
+    /** A phone just paired, whose chat should open; see [Messenger.openedPaired]. */
     val justPaired: String? = null,
 )
 
-/** Everything here runs on the main thread; the net module moves I/O off it. */
-class PairlineViewModel(application: Application) : AndroidViewModel(application) {
+/**
+ * Pairline's state and work for the whole app: paired phones, pairing,
+ * connections, discovery, texts and files. One per process ([get]), so that
+ * connections outlive the screens: [MessagingService] keeps the process
+ * alive while any are open. Everything here runs on the main thread; the net
+ * module moves I/O off it.
+ */
+class Messenger private constructor(private val application: Application) {
+    /** Lives as long as the process. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val identities = IdentityStore(application)
     private val store = PairlineStore.get(application)
     private val device = LocalDevice(
@@ -152,6 +169,15 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     private val progress = MutableStateFlow<Map<String, Long>>(emptyMap())
     private val ledger = Ledger()
 
+    val notifications = Notifications(application)
+
+    /** The app is on screen, and which chat, if any. */
+    private var onScreen = false
+    private var openChat: String? = null
+
+    /** The file exchange on each live connection, by peer. */
+    private val exchanges = mutableMapOf<String, FileExchange>()
+
     private val discovery = LanDiscovery(application)
     private var ownPublicKey: ByteArray? = null
     private val connections = mutableMapOf<String, PeerConnection>()
@@ -166,7 +192,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     private var decision: CompletableDeferred<Boolean>? = null
 
     init {
-        viewModelScope.launch {
+        scope.launch {
             lanAddresses(application).collect { found -> _state.update { it.copy(lanAddresses = found) } }
         }
         attempt("Could not load this phone's identity") {
@@ -178,6 +204,9 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
             }
             _state.update { it.copy(deviceId = id) }
         }
+        scope.launch {
+            state.map { it.connected.isNotEmpty() }.distinctUntilChanged().collect { if (it) keepRunning() }
+        }
         attempt("Could not load the chats") {
             store.conversations().collect { found ->
                 val shared = found.groupingBy { it.displayName }.eachCount().filterValues { it > 1 }.keys
@@ -185,11 +214,58 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
                     val id = deviceId(it.publicKey).toHex().take(8)
                     // Two phones of the same model would otherwise look the same.
                     val name = if (it.displayName in shared) "${it.displayName} ($id)" else it.displayName
-                    PeerRow(it.publicKey.toHex(), name, id, it.lastBody, it.lastOutgoing, it.lastAtMs, it.lastFile, it.unread)
+                    PeerRow(
+                        it.publicKey.toHex(), name, id, it.lastBody, it.lastOutgoing, it.lastAtMs, it.lastFile,
+                        it.unread, it.autoAcceptFiles,
+                    )
                 }
                 _state.update { it.copy(peers = peers) }
             }
         }
+    }
+
+    // ---------- foreground and background ----------
+
+    /** Call from the activity's onStart and onStop. */
+    fun onScreen(visible: Boolean) {
+        onScreen = visible
+        if (visible) {
+            openChat?.let(notifications::clear)
+            keepRunning()
+        }
+    }
+
+    /** A chat is on screen, so its texts need no notification. */
+    fun chatOpened(key: String) {
+        openChat = key
+        notifications.clear(key)
+    }
+
+    fun chatClosed(key: String) {
+        if (openChat == key) openChat = null
+    }
+
+    /**
+     * While any peer is connected, run [MessagingService], which keeps the
+     * process and so the connections alive in the background. Android lets
+     * only an app on screen start it; it stops itself.
+     */
+    private fun keepRunning() {
+        if (onScreen && state.value.connected.isNotEmpty()) MessagingService.start(application)
+    }
+
+    /** Close every connection, and don't reconnect until the user asks or the peers are seen again. */
+    fun disconnectAll() {
+        held += connections.keys
+        connections.values.toList().forEach { it.close() }
+    }
+
+    /** Tell the user about something new from [peer], unless its chat is on screen. */
+    private fun announce(peer: ByteArray, line: String) {
+        val key = peer.toHex()
+        if (onScreen && openChat == key) return
+        val name = state.value.peers.find { it.key == key }?.name ?: "A paired phone"
+        notifications.message(key, name, line)
     }
 
     // ---------- listening ----------
@@ -236,7 +312,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
         held.retainAll(nearby.keys)
         autoConnects.entries.removeAll { (key, job) -> (key !in nearby).also { gone -> if (gone) job.cancel() } }
         for (key in nearby.keys) {
-            if (autoConnects[key]?.isActive != true) autoConnects[key] = viewModelScope.launch { autoConnect(key) }
+            if (autoConnects[key]?.isActive != true) autoConnects[key] = scope.launch { autoConnect(key) }
         }
     }
 
@@ -389,7 +465,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
                     }
                     FileLine(it.size, it.mimeType, it.state, it.error, moving[row.messageId.toHex()], path)
                 }
-                ChatLine(row.id, row.body, row.outgoing, row.delivered, row.sentAtMs, file)
+                ChatLine(row.id, row.messageId.toHex(), row.body, row.outgoing, row.delivered, row.sentAtMs, file)
             }
         }.flowOn(Dispatchers.Default)
 
@@ -405,7 +481,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
      * goes out like a text: now if [peer] is connected, otherwise once it is.
      */
     fun sendFile(peer: PeerRow, uri: Uri) = attempt("Could not send the file") {
-        val resolver = getApplication<Application>().contentResolver
+        val resolver = application.contentResolver
         val now = System.currentTimeMillis()
         val id = newMessageId(now)
         val (name, size) = withContext(Dispatchers.IO) {
@@ -431,7 +507,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     fun saveFile(line: ChatLine, target: Uri) = attempt("Could not save the file") {
         val source = line.file?.path ?: return@attempt
         withContext(Dispatchers.IO) {
-            val output = getApplication<Application>().contentResolver.openOutputStream(target)
+            val output = application.contentResolver.openOutputStream(target)
                 ?: throw IOException("can't write there")
             output.use { out -> source.inputStream().use { it.copyTo(out) } }
         }
@@ -439,6 +515,22 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun noAppToOpen() = notify("No app on this phone can open that file")
+
+    /** Accept files from [peer] without asking, or ask each time. */
+    fun setAutoAcceptFiles(peer: PeerRow, on: Boolean) = attempt("Could not change the setting") {
+        store.setAutoAcceptFiles(peer.key.hexToBytes(), on)
+    }
+
+    /**
+     * Answer an incoming file. If [peer] is connected, the answer goes now;
+     * otherwise when it next offers the file.
+     */
+    fun decideFile(peer: PeerRow, line: ChatLine, accept: Boolean) = attempt("Could not answer") {
+        val id = line.messageId.hexToBytes()
+        if (!store.decideFile(peer.key.hexToBytes(), id, accept)) return@attempt
+        val files = exchanges[peer.key] ?: return@attempt
+        if (accept) files.approved(id) else files.declined(id)
+    }
 
     /** Report progress about every half megabyte, not every chunk. */
     private fun onProgress(id: String, bytes: Long?) {
@@ -453,13 +545,24 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     private inner class Ledger : FileLedger {
         override suspend fun offered(peer: ByteArray, offer: FileOffer): StoredIncoming {
             val mimeType = offer.mimeType.takeIf { MIME_TYPE.matches(it) } ?: GENERIC_TYPE
+            val isNew = store.incoming(peer, offer.id) == null
             val stored = store.offeredFile(peer, offer.id, offer.name, offer.size, mimeType, offer.hash, offer.sentAtMs)
+            if (isNew && stored.file?.state == FileState.AWAITING) announce(peer, "Wants to send you ${stored.body}")
             // A text with this ID: nothing matches, so the offer is refused.
-            val file = stored.file ?: return StoredIncoming(-1, ByteArray(0), complete = false)
-            return StoredIncoming(file.size, file.hash, file.state == FileState.DONE)
+            val file = stored.file ?: return StoredIncoming(-1, ByteArray(0), OfferStatus.DECLINED)
+            val status = when (file.state) {
+                FileState.DONE -> OfferStatus.COMPLETE
+                FileState.AWAITING -> OfferStatus.AWAITING
+                FileState.DECLINED -> OfferStatus.DECLINED
+                else -> OfferStatus.ACCEPTED
+            }
+            return StoredIncoming(file.size, file.hash, status)
         }
 
-        override suspend fun arrived(peer: ByteArray, id: ByteArray) = store.fileArrived(peer, id)
+        override suspend fun arrived(peer: ByteArray, id: ByteArray) {
+            store.fileArrived(peer, id)
+            store.incoming(peer, id)?.let { announce(peer, "Sent you ${it.body}") }
+        }
 
         override suspend fun failed(peer: ByteArray, id: ByteArray, outgoing: Boolean, reason: String) =
             store.fileFailed(peer, id, outgoing, reason)
@@ -560,23 +663,27 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
         connections.put(key, connection)?.close()
         attachedAt[key] = SystemClock.elapsedRealtime()
         _state.update { it.copy(connected = it.connected + key) }
-        viewModelScope.launch {
+        scope.launch {
             try {
                 coroutineScope {
                     val files = FileExchange(connection, spool, ledger, this, ::onProgress)
+                    exchanges[key] = files
                     launch { sendOutbox(connection, files) }
                     try {
                         connection.run { event ->
                             // A text is acknowledged once this returns, so store it first.
                             when (event) {
-                                is PeerEvent.TextReceived ->
-                                    store.addReceived(connection.peerStatic, event.messageId, event.body, event.sentAtMs)
+                                is PeerEvent.TextReceived -> {
+                                    val new = store.addReceived(connection.peerStatic, event.messageId, event.body, event.sentAtMs)
+                                    if (new) announce(connection.peerStatic, event.body)
+                                }
                                 is PeerEvent.Delivered -> store.markDelivered(connection.peerStatic, event.messageIds)
                                 is PeerEvent.File -> files.handle(event)
                             }
                         }
                     } finally {
                         files.stopped()
+                        if (exchanges[key] === files) exchanges.remove(key)
                     }
                 }
             } catch (_: IOException) {
@@ -605,7 +712,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     private fun setPairing(pairing: PairingState) = _state.update { it.copy(pairing = pairing) }
 
     /** Run a task, turning expected failures into a notice. */
-    private fun attempt(what: String, block: suspend () -> Unit): Job = viewModelScope.launch {
+    private fun attempt(what: String, block: suspend () -> Unit): Job = scope.launch {
         try {
             block()
         } catch (e: IOException) {
@@ -636,7 +743,7 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun deviceName(): String =
-        Settings.Global.getString(getApplication<Application>().contentResolver, Settings.Global.DEVICE_NAME)
+        Settings.Global.getString(application.contentResolver, Settings.Global.DEVICE_NAME)
             ?: Build.MODEL
 
     /**
@@ -671,6 +778,13 @@ class PairlineViewModel(application: Application) : AndroidViewModel(application
                 if (d != 0) return d < 0
             }
             return false
+        }
+
+        @Volatile
+        private var instance: Messenger? = null
+
+        fun get(context: Context): Messenger = instance ?: synchronized(this) {
+            instance ?: Messenger(context.applicationContext as Application).also { instance = it }
         }
 
         private const val GENERIC_TYPE = "application/octet-stream"

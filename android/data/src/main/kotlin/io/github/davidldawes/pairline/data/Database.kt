@@ -26,6 +26,8 @@ internal class PeerEntity(
     @ColumnInfo(name = "display_name") val displayName: String,
     /** The newest incoming text the user has seen (a [MessageEntity.id]); added in version 2. */
     @ColumnInfo(name = "last_read_id", defaultValue = "0") val lastReadId: Long = 0,
+    /** Accept files from this peer without asking; added in version 4. */
+    @ColumnInfo(name = "auto_accept_files", defaultValue = "0") val autoAcceptFiles: Boolean = false,
 )
 
 /**
@@ -78,6 +80,7 @@ internal class ConversationRow(
     @ColumnInfo(name = "last_at") val lastAtMs: Long?,
     @ColumnInfo(name = "last_file") val lastFile: Boolean?,
     val unread: Int,
+    @ColumnInfo(name = "auto_accept_files") val autoAcceptFiles: Boolean,
 )
 
 internal class PeerSummary(
@@ -101,7 +104,7 @@ internal interface PairlineDao {
 
     /** Newest conversation first; peers with no texts last, oldest pairing first. */
     @Query(
-        "SELECT p.public_key, p.display_name, m.body AS last_body, m.outgoing AS last_outgoing, " +
+        "SELECT p.public_key, p.display_name, p.auto_accept_files, m.body AS last_body, m.outgoing AS last_outgoing, " +
             "m.sent_at_ms AS last_at, m.file_size IS NOT NULL AS last_file, (SELECT COUNT(*) FROM messages u WHERE u.peer_key = p.public_key " +
             "AND u.outgoing = 0 AND u.id > p.last_read_id) AS unread FROM peers p " +
             "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages x WHERE x.peer_key = p.public_key) " +
@@ -136,7 +139,7 @@ internal interface PairlineDao {
     @Query(
         "INSERT OR IGNORE INTO messages (peer_key, message_id, outgoing, body, sent_at_ms, delivered, " +
             "file_size, file_hash, mime_type, file_state) " +
-            "VALUES (:peer, :messageId, 0, :name, :sentAtMs, 0, :size, :hash, :mimeType, ${FileState.PENDING})",
+            "VALUES (:peer, :messageId, 0, :name, :sentAtMs, 0, :size, :hash, :mimeType, :state)",
     )
     suspend fun addReceivedFile(
         peer: ByteArray,
@@ -146,7 +149,29 @@ internal interface PairlineDao {
         size: Long,
         hash: ByteArray,
         mimeType: String,
+        state: Int,
     )
+
+    /** True if the text is new, false if it was stored already. */
+    @Transaction
+    suspend fun addReceivedText(peer: ByteArray, messageId: ByteArray, body: String, sentAtMs: Long): Boolean {
+        if (message(peer, outgoing = false, messageId = messageId) != null) return false
+        addReceived(peer, messageId, body, sentAtMs)
+        return true
+    }
+
+    @Query("SELECT auto_accept_files FROM peers WHERE public_key = :peer")
+    suspend fun autoAcceptFiles(peer: ByteArray): Boolean?
+
+    @Query("UPDATE peers SET auto_accept_files = :on WHERE public_key = :peer")
+    suspend fun setAutoAcceptFiles(peer: ByteArray, on: Boolean)
+
+    /** The user's answer to an incoming file; only a file still awaiting one changes. */
+    @Query(
+        "UPDATE messages SET file_state = :state, file_error = :error WHERE peer_key = :peer AND outgoing = 0 " +
+            "AND message_id = :messageId AND file_state = ${FileState.AWAITING}",
+    )
+    suspend fun decideFile(peer: ByteArray, messageId: ByteArray, state: Int, error: String?): Int
 
     @Query(
         "UPDATE messages SET file_state = :state, file_error = :error " +
@@ -154,7 +179,11 @@ internal interface PairlineDao {
     )
     suspend fun setFileState(peer: ByteArray, outgoing: Boolean, messageId: ByteArray, state: Int, error: String?)
 
-    /** Store an incoming file's offer unless it is stored already; a failed one starts again. */
+    /**
+     * Store an incoming file's offer unless it is stored already: accepted if
+     * the peer's files are auto-accepted, otherwise awaiting the user. A
+     * failed one, which the user accepted before, starts again.
+     */
     @Transaction
     suspend fun offeredFile(
         peer: ByteArray,
@@ -165,10 +194,12 @@ internal interface PairlineDao {
         hash: ByteArray,
         mimeType: String,
     ): MessageEntity {
-        addReceivedFile(peer, messageId, name, sentAtMs, size, hash, mimeType)
+        val state = if (autoAcceptFiles(peer) == true) FileState.PENDING else FileState.AWAITING
+        addReceivedFile(peer, messageId, name, sentAtMs, size, hash, mimeType, state)
         val stored = message(peer, outgoing = false, messageId = messageId)!!
         if (stored.fileState == FileState.FAILED) {
             setFileState(peer, outgoing = false, messageId = messageId, state = FileState.PENDING, error = null)
+            return message(peer, outgoing = false, messageId = messageId)!!
         }
         return stored
     }
@@ -186,19 +217,26 @@ internal interface PairlineDao {
     suspend fun markDelivered(peer: ByteArray, messageId: ByteArray)
 }
 
-/** Where a file stands. An outgoing file that arrived is also [MessageEntity.delivered]. */
+/**
+ * Where a file stands. [PENDING]: accepted, moving or waiting to. An outgoing
+ * file that arrived is also [MessageEntity.delivered]. [AWAITING] and
+ * [DECLINED] are for incoming files the user must accept (version 4).
+ */
 object FileState {
     const val PENDING = 0
     const val DONE = 1
     const val FAILED = 2
+    const val AWAITING = 3
+    const val DECLINED = 4
 }
 
 @Database(
     entities = [PeerEntity::class, MessageEntity::class],
-    version = 3,
+    version = 4,
     autoMigrations = [
         AutoMigration(from = 1, to = 2, spec = MarkExistingRead::class),
         AutoMigration(from = 2, to = 3),
+        AutoMigration(from = 3, to = 4),
     ],
 )
 internal abstract class PairlineDatabase : RoomDatabase() {

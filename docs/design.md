@@ -66,7 +66,7 @@ The app has five layers. A sans-IO Rust core does every cryptographic operation;
 
 *Diagram (text form): "The Rust core does all crypto; Kotlin owns UI, I/O and storage." Phone A, top to bottom:*
 
-1. *UI — Compose screens: Pair, Chats, Files, Settings · ViewModels + StateFlow.*
+1. *UI — Compose screens: Pair, Chats, Files, Settings · an app-wide `Messenger` + StateFlow (not a ViewModel, so connections outlive the screens).*
 2. *Kotlin services — Connections (TCP, outbox) · Discovery (NSD, peer tags) · Pairing UI (QR, camera) · Repository (Room DAOs).*
 3. *UniFFI-generated Kotlin bindings — bytes and events cross here.*
 4. *Rust core (sans-IO, no sockets) — Noise (snow) · Pairing (ML-KEM, PSKs) · Wire format (frames, prost) · Keys (BLAKE2s, zeroize).*
@@ -140,7 +140,7 @@ One hardware-backed Keystore key protects everything else. App data on disk is c
 1. **Wrapping key:** AES-256-GCM in `AndroidKeyStore`, non-exportable, in StrongBox when the phone has it and the TEE otherwise.
 2. **Identity key:** the X25519 static private key is created in software, because `snow` needs the raw scalar. It is stored only after AES-GCM wrapping with the Keystore key. Keystore's own X25519 support can't feed `snow`, and it isn't on every device.
 3. **Database key:** a random 32-byte SQLCipher raw key, wrapped the same way. It stays in memory while the database is open. If it is lost or wrong, opening fails and the file is kept. SQLCipher holds peers, pair secrets, messages and the outbox.
-4. **Received files:** written to app-private storage by default. An explicit **Save** copies a file out through the Storage Access Framework; after that, it is the user's. **Open** lets one app the user picks read that one file, through a `FileProvider` that covers only whole files. Files rely on Android's file-based encryption, not SQLCipher; the database holds their names, sizes and hashes. A file from a paired phone is accepted if there is room for it plus 64 MiB; for now that is automatic. Decided (2026-12-21): a per-peer setting, "Auto-accept file transfers". With it on, files are accepted at once; with it off, the receiving user approves each offer. Sent files are copied in when the user picks them, so a transfer can resume even if the original moves.
+4. **Received files:** written to app-private storage by default. An explicit **Save** copies a file out through the Storage Access Framework; after that, it is the user's. **Open** lets one app the user picks read that one file, through a `FileProvider` that covers only whole files. Files rely on Android's file-based encryption, not SQLCipher; the database holds their names, sizes and hashes. A file from a paired phone is accepted if there is room for it plus 64 MiB, and if the user agrees: each peer has an **Auto-accept files** setting (decided 2026-12-21, built the same day), off by default. With it on, files are accepted at once; with it off, the offer shows in the chat with Accept and Decline, and a notification if the chat isn't on screen. The About page tells users that files rely on Android's encryption, not the database's. Sent files are copied in when the user picks them, so a transfer can resume even if the original moves.
 5. **In memory:** the Rust core keeps keys in `zeroize` types and wipes session keys on close. Kotlin passes key material as `ByteArray` and clears it after use, never as `String`.
 
 **Optional app lock:** a second Keystore key that requires biometric or device-credential authentication (`setUserAuthenticationRequired`). It gates opening the database. Without it, data is protected while the phone is locked but readable by anyone who unlocks it.
@@ -159,7 +159,7 @@ The biggest platform constraint is Android 17's local-network permission. Apps t
 | `CAMERA` (runtime) | Scan the pairing QR code | All versions | When the joiner taps Scan |
 | `POST_NOTIFICATIONS` (runtime) | Notification for the foreground service and incoming messages | Android 13+ (API 33); granted automatically below | After first pairing |
 | `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE` | Sockets; know when Wi-Fi changes | All versions | Install time |
-| `FOREGROUND_SERVICE` + a type permission | Keep long transfers alive in the background | All versions; service types mandatory from Android 14 (API 34) | Install time |
+| `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_REMOTE_MESSAGING` | Keep connections and transfers alive in the background | All versions; service types mandatory from Android 14 (API 34) | Install time |
 | `NEARBY_WIFI_DEVICES` (runtime) | Hotspot fallback | Android 13+; below that, likely `ACCESS_FINE_LOCATION` with location on (verify) | When the user picks Use my hotspot |
 
 NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off connections. This app must also listen for inbound connections, so it needs the full permission anyway.
@@ -167,8 +167,9 @@ NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off conne
 **Lifecycle**
 
 - Listen and advertise only while the app is in the foreground. This is the simplest battery and privacy story.
-- A file transfer or open chat that goes to the background moves into a foreground service with a visible notification. The service type is likely `connectedDevice`; confirm its prerequisite permissions against current docs before building.
-- Stop the listener and NSD registration on `onStop` when nothing is running.
+- While any peer is connected, `MessagingService` runs as a foreground service, so connections, transfers and incoming texts carry on with the app in the background. It is started while the app is on screen (Android forbids starting one from the background) and stops itself when the last connection closes. Its notification names who is connected and has a Disconnect action. The type is `remoteMessaging` (no runtime prerequisites, no time limit); Android's docs steer messaging apps to it rather than `connectedDevice`. Connections don't survive the process, so it isn't restarted if killed.
+- Stop the listener and NSD registration on `onStop`; open connections stay up in the service. A phone in the background is therefore not found, and can't be reached, until its app is opened again.
+- Texts and files arriving while their chat isn't on screen raise a notification, one per peer. On a locked phone that hides sensitive content, it says only "New message".
 
 **Network quirks**
 
@@ -327,7 +328,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 5. NSD discovery with rotating tags; `IKpsk2` reconnects. *(Done: checked between a real phone and a computer standing in for a second phone, including a tag rotation; not yet between two phones. Wire details are in protocol.md.)*
 6. Messaging UI, outbox and acks. *(Done.)*
 7. File transfer with resume. *(Done.)*
-8. Hotspot fallback, foreground service.
+8. Hotspot fallback, foreground service. *(Foreground service and notifications done; hotspot fallback not started.)*
 9. External security review, then beta.
 
 Phases 2–4 follow the roadmap above. Each ends with its own security review before release.

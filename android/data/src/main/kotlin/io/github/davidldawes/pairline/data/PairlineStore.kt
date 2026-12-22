@@ -37,6 +37,8 @@ class Conversation(
     val lastFile: Boolean,
     /** Incoming texts newer than the last one [PairlineStore.markRead] was given. */
     val unread: Int,
+    /** Files from this peer are accepted without asking. */
+    val autoAcceptFiles: Boolean,
 )
 
 /** A paired device with its secret. Wipe [pairSecret] after use. */
@@ -103,7 +105,7 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
             rows.map {
                 Conversation(
                     it.publicKey, it.displayName, it.lastBody, it.lastOutgoing == true, it.lastAtMs,
-                    it.lastFile == true, it.unread,
+                    it.lastFile == true, it.unread, it.autoAcceptFiles,
                 )
             }
         }
@@ -127,9 +129,13 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
         it.add(MessageEntity(peerKey = peer, messageId = messageId, outgoing = true, body = body, sentAtMs = sentAtMs))
     }
 
-    /** Store a text from [peer]. One already stored is ignored: it is a resend. */
-    suspend fun addReceived(peer: ByteArray, messageId: ByteArray, body: String, sentAtMs: Long) =
-        run { it.addReceived(peer, messageId, body, sentAtMs) }
+    /** Store a text from [peer]. One already stored is ignored: it is a resend. True if it was new. */
+    suspend fun addReceived(peer: ByteArray, messageId: ByteArray, body: String, sentAtMs: Long): Boolean =
+        run { it.addReceivedText(peer, messageId, body, sentAtMs) }
+
+    /** An incoming file or text, by its ID. */
+    suspend fun incoming(peer: ByteArray, messageId: ByteArray): StoredMessage? =
+        run { dao -> dao.message(peer, outgoing = false, messageId = messageId)?.let(::toStored) }
 
     /** Queue a file for [peer], already copied in; it leaves the outbox once delivered or failed. */
     suspend fun queueFile(
@@ -149,7 +155,23 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
         )
     }
 
-    /** Store a file [peer] offers, unless stored already, and return what is stored. A failed one starts again. */
+    /** Accept files from [peer] without asking, or ask each time. */
+    suspend fun setAutoAcceptFiles(peer: ByteArray, on: Boolean) = run { it.setAutoAcceptFiles(peer, on) }
+
+    /**
+     * The user accepts or declines a file awaiting an answer. False if it
+     * wasn't awaiting one.
+     */
+    suspend fun decideFile(peer: ByteArray, messageId: ByteArray, accept: Boolean): Boolean = run {
+        val state = if (accept) FileState.PENDING else FileState.DECLINED
+        it.decideFile(peer, messageId, state, if (accept) null else "declined") > 0
+    }
+
+    /**
+     * Store a file [peer] offers, unless stored already, and return what is
+     * stored. A new one is accepted if [peer]'s files are auto-accepted, and
+     * otherwise awaits the user. A failed one starts again.
+     */
     suspend fun offeredFile(
         peer: ByteArray,
         messageId: ByteArray,

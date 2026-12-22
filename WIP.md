@@ -5,12 +5,11 @@ status; this file tracks only what is left from that session. Steps are in the
 recommended order. PR #5 is merged, and the local build and the app's first run
 are checked (results are in `CLAUDE.md`).
 
-## 1. Next feature: the foreground service
+## 1. Next feature: the hotspot fallback
 
-Chats and files work (see `CLAUDE.md`, "Messaging screens" and "Files"). Next
-in the phase 1 build order are a foreground service, so transfers and
-connections survive the app going to the background and new texts and files
-raise notifications, and the hotspot fallback.
+Chats, files, the foreground service and notifications work (see `CLAUDE.md`).
+Last in the phase 1 build order is the hotspot fallback for networks that
+block phone-to-phone traffic (`docs/design.md`, "Network quirks").
 
 ## 2. Smaller follow-ups
 
@@ -26,13 +25,12 @@ raise notifications, and the hotspot fallback.
 - Try the chat screens on the real phone: the keyboard, the back gesture,
   TalkBack and a large font size. Send files between the phone and an
   emulator, and time a large one over real Wi-Fi.
-- Files: add the per-peer setting "Auto-accept file transfers" (decided
-  2026-12-21; see `docs/design.md`, storage). On: accept at once, as now.
-  Off: show the offer in the chat with Accept and Decline, and send
-  `FileAccept` or `FileReject` from there. The default is still to decide.
-- Add a Help / About page. It must say that received and sent files rely on
-  Android's own disk encryption, not the encrypted database (decided
-  2026-12-21); the licence notices could live there too.
+- A phone whose user tapped Disconnect refuses the other phone's connections
+  until it sees it on the network again or its user connects. The other
+  phone's user gets no message: the connection just closes. Say why.
+- The app has no launcher icon, so notifications show the default robot.
+- Try the foreground service and notifications on the real phone, including
+  a long transfer with the screen off and the lock-screen privacy.
 - Files: a failed send has no Retry yet; files can't be deleted; sent files
   are kept as a second copy; images show no preview.
 - Once, between emulators, the host stored a new pairing but the joiner did
@@ -53,11 +51,9 @@ raise notifications, and the hotspot fallback.
 - Check hybrid handshake speed and app size on a real phone.
 - Add the official Noise test vectors, and an interop test against a second
   Noise implementation (for example Go `flynn/noise`).
-- If the Android CI job fails again resolving the Kotlin Compose plugin (it
-  happened once, on 2026-12-20, and a re-run fixed it), add retries for that
-  download.
-- Show third-party licences in the app before any release. SQLCipher's BSD
-  licence requires its notice.
+- Show third-party licences in the app before any release, on the About
+  page, which names the main libraries but says the notices are still to
+  come. SQLCipher's BSD licence requires its notice.
 - Build and try a release (minified) APK. Only debug builds have been run.
 - Add a Gradle licence report for Android dependencies. `CONTRIBUTING.md`
   says it's planned.

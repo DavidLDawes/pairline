@@ -33,7 +33,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun PairScreen(
     state: UiState,
-    model: PairlineViewModel,
+    model: Messenger,
     snackbar: SnackbarHostState,
     onScan: () -> Unit,
     back: () -> Unit,
@@ -64,7 +64,7 @@ fun PairScreen(
 }
 
 @Composable
-private fun PairingSteps(pairing: PairingState, model: PairlineViewModel, onScan: () -> Unit) {
+private fun PairingSteps(pairing: PairingState, model: Messenger, onScan: () -> Unit) {
     when (pairing) {
         PairingState.Idle -> {
             val packages = LocalContext.current.packageManager
@@ -117,5 +117,5 @@ private fun CheckCode(code: String) {
 }
 
 @Composable
-private fun CancelButton(model: PairlineViewModel) =
+private fun CancelButton(model: Messenger) =
     OutlinedButton(onClick = model::cancelPairing) { Text("Cancel") }

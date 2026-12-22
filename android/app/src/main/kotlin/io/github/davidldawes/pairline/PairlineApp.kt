@@ -35,9 +35,20 @@ data object PairKey : NavKey
 @Serializable
 data object ThisPhoneKey : NavKey
 
+@Serializable
+data object AboutKey : NavKey
+
 /** The app's screens. Each shows the view model's notices as snackbars. */
 @Composable
-fun PairlineApp(model: PairlineViewModel, lanAllowed: Boolean, onAllowLan: () -> Unit, onScan: () -> Unit) {
+fun PairlineApp(
+    model: Messenger,
+    lanAllowed: Boolean,
+    onAllowLan: () -> Unit,
+    onScan: () -> Unit,
+    /** A chat to open now, from a notification; [onOpened] once it is. */
+    openPeer: String? = null,
+    onOpened: () -> Unit = {},
+) {
     val state by model.state.collectAsStateWithLifecycle()
     val backStack = rememberNavBackStack(ChatsKey)
     val snackbar = remember { SnackbarHostState() }
@@ -47,6 +58,14 @@ fun PairlineApp(model: PairlineViewModel, lanAllowed: Boolean, onAllowLan: () ->
         LaunchedEffect(notice) {
             snackbar.showSnackbar(notice, actionLabel = "Dismiss", duration = SnackbarDuration.Long)
             model.dismissNotice()
+        }
+    }
+
+    openPeer?.let { peer ->
+        LaunchedEffect(peer) {
+            while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
+            backStack.add(ChatKey(peer))
+            onOpened()
         }
     }
 
@@ -60,6 +79,7 @@ fun PairlineApp(model: PairlineViewModel, lanAllowed: Boolean, onAllowLan: () ->
                     open = { backStack.add(ChatKey(it)) },
                     pair = { backStack.add(PairKey) },
                     thisPhone = { backStack.add(ThisPhoneKey) },
+                    about = { backStack.add(AboutKey) },
                 )
             }
             entry<ChatKey> { key -> ChatScreen(key.peer, state, model, snackbar, back) }
@@ -73,6 +93,7 @@ fun PairlineApp(model: PairlineViewModel, lanAllowed: Boolean, onAllowLan: () ->
                 )
             }
             entry<ThisPhoneKey> { ThisPhoneScreen(state, back) }
+            entry<AboutKey> { AboutScreen(back) }
         },
     )
 }
