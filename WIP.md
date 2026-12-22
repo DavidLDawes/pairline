@@ -5,12 +5,11 @@ status; this file tracks only what is left from that session. Steps are in the
 recommended order. PR #5 is merged, and the local build and the app's first run
 are checked (results are in `CLAUDE.md`).
 
-## 1. Next feature: the messaging screen
+## 1. Next feature: file transfer
 
-Paired phones now find each other on Wi-Fi and connect by themselves (see
-`CLAUDE.md`, "Discovery"). The typed address stays as a fallback. Next in the
-phase 1 build order is a proper messaging screen, then file transfer with
-resume, the hotspot fallback and a foreground service.
+The app has proper chat screens now (see `CLAUDE.md`, "Messaging screens").
+Next in the phase 1 build order is file transfer with resume, then the hotspot
+fallback and a foreground service, which brings notifications for new texts.
 
 ## 2. Smaller follow-ups
 
@@ -19,7 +18,12 @@ resume, the hotspot fallback and a foreground service.
 - Test discovery between two real phones, with the higher-ID phone connecting
   first, and on Android 13 or older, which resolves with the old
   `resolveService` API.
-- There is no way to unpair a phone in the app yet.
+- There is no way to unpair or rename a phone in the app yet; the chat's
+  overflow menu is the natural place.
+- Texts beyond the latest 500 in a chat are stored but not shown; add paging
+  if chats get that long.
+- Try the chat screens on the real phone: the keyboard, the back gesture,
+  TalkBack and a large font size.
 - `./gradlew lint` fails with `NewApi` errors in `core-bindings`: the generated
   bindings call `Reference.reachabilityFence` (API 28) and `Cleaner` (API 33),
   but minSdk is 26. Run the app on an API 26 emulator to see whether it really
@@ -34,8 +38,6 @@ resume, the hotspot fallback and a foreground service.
 - Check hybrid handshake speed and app size on a real phone.
 - Add the official Noise test vectors, and an interop test against a second
   Noise implementation (for example Go `flynn/noise`).
-- Bump the AndroidX versions in `libs.versions.toml` (`activityCompose`,
-  `coreKtx`, `lifecycle`), which were chosen conservatively.
 - If the Android CI job fails again resolving the Kotlin Compose plugin (it
   happened once, on 2026-12-20, and a re-run fixed it), add retries for that
   download.

@@ -325,7 +325,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 3. Keystore wrapping, SQLCipher, peer table. *(Done.)*
 4. QR pairing end to end, including the Accept prompt and the 6-digit check code. *(Done and checked between two emulators with a simulated camera; not yet on real phones.)*
 5. NSD discovery with rotating tags; `IKpsk2` reconnects. *(Done: checked between a real phone and a computer standing in for a second phone, including a tag rotation; not yet between two phones. Wire details are in protocol.md.)*
-6. Messaging UI, outbox and acks. *(Outbox and acks done.)*
+6. Messaging UI, outbox and acks. *(Done.)*
 7. File transfer with resume.
 8. Hotspot fallback, foreground service.
 9. External security review, then beta.

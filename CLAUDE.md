@@ -16,7 +16,7 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
   - `fuzz/` — cargo-fuzz targets (nightly, outside the workspace).
   - `deny.toml` — licence/advisory policy (MPL-2.0-compatible licences only; no AGPL/GPL).
 - `android/` — Gradle project (AGP 9.1.1 with built-in Kotlin, so no `kotlin-android` plugin; Kotlin 2.3.20; Compose BOM 2026.09.00; minSdk 26, targetSdk/compileSdk 37).
-  - `app` — Compose UI; flavours `play` and `foss`.
+  - `app` — Compose UI (Navigation 3: `PairlineApp` hosts `ChatsScreen`, `ChatScreen`, `PairScreen`, `ThisPhoneScreen`); flavours `play` and `foss`.
   - `core-bindings` — Exec tasks run `cargo ndk` (→ `src/main/jniLibs`) and `uniffi-bindgen` (→ `src/main/kotlin/generated`) before `preBuild`; both outputs are git-ignored. Uses JNA (`@aar`).
   - `data` — `KeyWrapper` (Keystore AES-256-GCM, StrongBox if present), `IdentityStore`, `PairlineStore` (Room 3 on SQLCipher: peers, pair secrets, texts, outbox; use `PairlineStore.get`). Schemas are checked in under `data/schemas`; a schema change needs a version bump and a migration.
   - `net` — `FramedConnection` (TCP + core framing; cancelling closes the socket), `Pairing` (`hostPairing`/`joinPairing`), `PeerConnection` (sessions, acks, keep-alive, rekey), `SessionListener`, `lanAddresses`, `DiscoveryTags` and `LanDiscovery` (DNS-SD adverts with rotating tags). `HostPeer` (a test) stands in for a second phone; see "Real phone" below.
@@ -63,16 +63,17 @@ Done:
 - Design review applied to `docs/design.md`: per-direction discovery tags (include the sender's device ID), adjacent-window acceptance, instance-name rotation, one-way-discovery fallback, and replay handling for session message 1 (also in `docs/protocol.md`).
 - Local Windows build: all core checks pass and both debug APKs build (Rust 1.100.1, cargo-ndk 4.1.2, JDK 25).
 - QR pairing: the app shows the invite as a QR code and scans it with CameraX + ZXing (both flavours), camera prompt included. Checked end to end with an emulator's virtual-scene camera. The text invite is gone.
-- Typed-IP connection: sessions, texts with acks, keep-alive, reconnects and the `ACCESS_LOCAL_NETWORK` prompt, checked between two API 37.1 emulators (play on one, foss on the other). `app` holds one bare screen (`HomeScreen`) and `PairlineViewModel`.
+- Typed-IP connection: sessions, texts with acks, keep-alive, reconnects and the `ACCESS_LOCAL_NETWORK` prompt, checked between two API 37.1 emulators (play on one, foss on the other). `app` now has proper screens: see "Messaging screens".
 - Encrypted database and outbox: texts survive restarts, and ones written while disconnected go out on the next connection. A text is acknowledged only after it is stored, resent with the same ID until acknowledged, and stored once. A lost or wrong key is an error and never deletes the database (SQLCipher's default handler would).
 - First run: the play debug APK starts on an API 37.1 x86_64 emulator with 16 KB pages, shows a device ID, and shows the same ID after a restart (so the Rust core loads through JNA and Keystore wrap/unwrap works). The 64-bit native libraries are stripped and 16 KB aligned.
 
 - Real phone (2026-12-21): the play debug APK on a moto g (2026), Android 16 (API 36, arm64, 4 KB pages), on home Wi-Fi, against an emulator using the PC webcam. The emulator scanned the phone's code through the webcam and paired. A text queued on the emulator went out on connect, a reply came back, and both apps restarted with their chats kept, no repeats, and the phone's queued text delivered on reconnect. No crashes, no message text in logcat. Not tried: the phone scanning, Android 17's local-network prompt, handshake timing.
 - Discovery (2026-12-21): DNS-SD adverts with rotating per-direction tags, connecting without an address (lower device ID first; the other after 5 s), reconnecting, and a tie-break when both connect at once. Checked between the moto g and `HostPeer` on the PC over Wi-Fi: each found the other within seconds, the phone connected by itself, a text queued while the PC was away went out on reconnect, and at a window boundary the phone re-advertised under a new name and tags without dropping the session. Not tried: two phones, the higher-ID side going first, Android 13 and older (which resolve with the old API).
 
+- Messaging screens (2026-12-21): Navigation 3 screens in `app`: the chat list (`ChatsScreen`: newest first, last text, time, unread badge, connection status), a chat (`ChatScreen`: bubbles with time and Waiting/Delivered, a message box, an overflow menu with Connect, Disconnect and Connect by address), `PairScreen` (opens the new chat once paired) and `ThisPhoneScreen` (device ID, addresses). Notices are snackbars. Two peers with the same name show their device IDs. The database is at version 2 (`peers.last_read_id`, an auto-migration that counts older texts as read). Checked between two API 37.1 emulators: an in-place upgrade from the version 1 build kept peers and texts, pairing opened the new chat, the emulators found each other over the virtual Wi-Fi's IPv6 and connected by themselves, texts went both ways, the badge counted and cleared on opening, Disconnect and Connect worked, and the open chat survived rotation. No crashes, no message text in logcat.
+
 Not yet verified:
 - Never run between two physical phones. One real phone has been tested: see "Real phone" above.
-- AndroidX versions (`activityCompose`, `coreKtx`, `lifecycle`) were chosen conservatively; bump to current.
 
 Local setup notes (Windows):
 - The MSVC Rust toolchain needs Visual Studio Build Tools with the C++ workload **and a Windows SDK**. Without the SDK, rustc can't locate MSVC's `link.exe` and falls back to Git's `/usr/bin/link`, failing with `link: extra operand`.
@@ -86,7 +87,7 @@ Local setup notes (Windows):
 ## Next steps
 
 1. Phase 1 build order (see `docs/design.md`, "Risks, open questions and build order"):
-   - messaging UI; file transfer with resume; hotspot fallback; foreground service.
+   - file transfer with resume; hotspot fallback; foreground service (with notifications for new texts).
 2. Add official Noise test vectors and an interop test against a second Noise implementation.
 
 ## Open questions (owner: David)

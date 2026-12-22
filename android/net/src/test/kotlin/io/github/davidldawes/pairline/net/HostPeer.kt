@@ -72,7 +72,7 @@ class HostPeer {
         }
         val goFirst = lower(deviceId(own), deviceId(peerKey))
         note("peer $name; ${if (goFirst) "this computer" else "the phone"} has the lower ID and connects first")
-        val seconds = System.getProperty("pairline.hostPeerSeconds", "120").toLong()
+        val seconds = (System.getProperty("pairline.hostPeerSeconds") ?: "120").toLong()
         val address = InetAddress.getByName(System.getProperty("pairline.hostPeerAddress")!!)
         withTimeoutOrNull(seconds * 1000) {
             withServer(47470) { server ->

@@ -26,6 +26,17 @@ import net.zetetic.database.sqlcipher.driver.SQLCipherDriver
 /** A paired device, without its secret. */
 class PairedPeer(val publicKey: ByteArray, val displayName: String)
 
+/** A paired device and its newest text, if any, for the list of chats. */
+class Conversation(
+    val publicKey: ByteArray,
+    val displayName: String,
+    val lastBody: String?,
+    val lastOutgoing: Boolean,
+    val lastAtMs: Long?,
+    /** Incoming texts newer than the last one [PairlineStore.markRead] was given. */
+    val unread: Int,
+)
+
 /** A paired device with its secret. Wipe [pairSecret] after use. */
 class PeerWithSecret(val publicKey: ByteArray, val pairSecret: ByteArray)
 
@@ -60,7 +71,7 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
     /** Add a peer, or update the pairing with one already known and keep its texts. */
     suspend fun savePeer(publicKey: ByteArray, pairSecret: ByteArray, displayName: String) {
         require(publicKey.size == KEY_LEN && pairSecret.size == KEY_LEN) { "keys must be $KEY_LEN bytes" }
-        run { it.savePeer(PeerEntity(publicKey, pairSecret, displayName)) }
+        run { it.savePeer(publicKey, pairSecret, displayName) }
     }
 
     /** Every paired device, oldest first, for discovery tags. Wipe the secrets after use. */
@@ -77,6 +88,20 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
         Log.w("PairlineStore", "could not look up a paired device", e)
         null
     }
+
+    /** Every paired device, newest conversation first. */
+    fun conversations(): Flow<List<Conversation>> = query { dao ->
+        dao.conversations().map { rows ->
+            rows.map { Conversation(it.publicKey, it.displayName, it.lastBody, it.lastOutgoing == true, it.lastAtMs, it.unread) }
+        }
+    }
+
+    /** The latest [limit] texts with [peer], oldest first. */
+    fun messagesWith(peer: ByteArray, limit: Int): Flow<List<StoredMessage>> =
+        query { dao -> dao.messagesWith(peer, limit).map(::toStored) }
+
+    /** The user has seen [peer]'s texts up to and including [upTo] (a [StoredMessage.id]). */
+    suspend fun markRead(peer: ByteArray, upTo: Long) = run { it.markRead(peer, upTo) }
 
     /** The latest texts with every peer, oldest first. */
     fun messages(limit: Int): Flow<List<StoredMessage>> = query { dao -> dao.latestMessages(limit).map(::toStored) }

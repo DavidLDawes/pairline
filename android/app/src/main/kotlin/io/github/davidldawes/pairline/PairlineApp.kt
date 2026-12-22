@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MPL-2.0
+package io.github.davidldawes.pairline
+
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation3.runtime.NavKey
+import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberNavBackStack
+import androidx.navigation3.ui.NavDisplay
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import kotlinx.serialization.Serializable
+
+@Serializable
+data object ChatsKey : NavKey
+
+@Serializable
+data class ChatKey(val peer: String) : NavKey
+
+@Serializable
+data object PairKey : NavKey
+
+@Serializable
+data object ThisPhoneKey : NavKey
+
+/** The app's screens. Each shows the view model's notices as snackbars. */
+@Composable
+fun PairlineApp(model: PairlineViewModel, lanAllowed: Boolean, onAllowLan: () -> Unit, onScan: () -> Unit) {
+    val state by model.state.collectAsStateWithLifecycle()
+    val backStack = rememberNavBackStack(ChatsKey)
+    val snackbar = remember { SnackbarHostState() }
+    val back: () -> Unit = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) }
+
+    state.notice?.let { notice ->
+        LaunchedEffect(notice) {
+            snackbar.showSnackbar(notice, actionLabel = "Dismiss", duration = SnackbarDuration.Long)
+            model.dismissNotice()
+        }
+    }
+
+    NavDisplay(
+        backStack = backStack,
+        onBack = back,
+        entryProvider = entryProvider {
+            entry<ChatsKey> {
+                ChatsScreen(
+                    state, snackbar, lanAllowed, onAllowLan,
+                    open = { backStack.add(ChatKey(it)) },
+                    pair = { backStack.add(PairKey) },
+                    thisPhone = { backStack.add(ThisPhoneKey) },
+                )
+            }
+            entry<ChatKey> { key -> ChatScreen(key.peer, state, model, snackbar, back) }
+            entry<PairKey> {
+                PairScreen(
+                    state, model, snackbar, onScan, back,
+                    opened = { peer ->
+                        back()
+                        backStack.add(ChatKey(peer))
+                    },
+                )
+            }
+            entry<ThisPhoneKey> { ThisPhoneScreen(state, back) }
+        },
+    )
+}
+
+@Composable
+fun BackButton(back: () -> Unit) = IconButton(onClick = back) {
+    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+}
+
+/** Where a peer stands, in words. */
+fun peerStatus(key: String, state: UiState): String = when (key) {
+    in state.connected -> "Connected"
+    in state.connecting -> "Connecting…"
+    in state.nearby -> "On this network"
+    else -> "Not seen on this network"
+}
+
+/** A time of day for today's texts, otherwise a short date. */
+fun shortTime(ms: Long, withDate: Boolean = false): String {
+    val zone = ZoneId.systemDefault()
+    val at = Instant.ofEpochMilli(ms).atZone(zone)
+    val time = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).format(at)
+    if (at.toLocalDate() == LocalDate.now(zone)) return time
+    val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT).format(at)
+    return if (withDate) "$date $time" else date
+}
