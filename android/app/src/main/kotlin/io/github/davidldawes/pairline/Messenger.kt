@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Log
 import io.github.davidldawes.pairline.core.CoreException
 import io.github.davidldawes.pairline.core.Identity
 import io.github.davidldawes.pairline.core.PeerHello
@@ -21,6 +22,7 @@ import io.github.davidldawes.pairline.net.FileLedger
 import io.github.davidldawes.pairline.net.FileOffer
 import io.github.davidldawes.pairline.net.FileSpool
 import io.github.davidldawes.pairline.net.OfferStatus
+import io.github.davidldawes.pairline.net.PairingStep
 import io.github.davidldawes.pairline.net.StoredIncoming
 import io.github.davidldawes.pairline.net.LanDiscovery
 import io.github.davidldawes.pairline.net.LocalDevice
@@ -45,6 +47,7 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.security.GeneralSecurityException
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -206,6 +209,10 @@ class Messenger private constructor(private val application: Application) {
     private var listening: Job? = null
     private var pairing: Job? = null
     private var decision: CompletableDeferred<Boolean>? = null
+
+    /** The phone the current pairing stored, and whether it had a chat here already. */
+    private var saved: Saved? = null
+    private class Saved(val key: ByteArray, val existed: Boolean)
 
     init {
         scope.launch {
@@ -392,7 +399,7 @@ class Messenger private constructor(private val application: Application) {
 
     // ---------- pairing ----------
 
-    fun host() = pair {
+    fun host() = pair("hosting") { step ->
         val addresses = state.value.lanAddresses
         if (addresses.isEmpty()) throw IOException("connect to Wi-Fi first")
         withServer(port = 0) { server ->
@@ -405,6 +412,8 @@ class Messenger private constructor(private val application: Application) {
                     answer.await()
                 },
                 save = ::save,
+                forget = ::forget,
+                step = step,
             )
         }
     }
@@ -430,14 +439,15 @@ class Messenger private constructor(private val application: Application) {
         notify("Could not start the camera")
     }
 
-    private fun join(invite: String) = pair {
+    private fun join(invite: String) = pair("joining") { step ->
         joinPairing(
             invite, device,
             onCandidate = {
                 setPairing(PairingState.Waiting(cleanName(it.hello.displayName), it.checkCode))
             },
-            save = ::save,
             binder = networks,
+            step = step,
+            save = ::save,
         )
     }
 
@@ -450,23 +460,58 @@ class Messenger private constructor(private val application: Application) {
         pairing?.cancel()
     }
 
-    private fun pair(block: suspend () -> Boolean) {
+    /**
+     * Run one pairing as [role] ("hosting" or "joining"). The log says how it
+     * ended and how far it got, so a failure can be read after its notice has
+     * gone. It holds exception types and messages only, which never carry
+     * keys, secrets or the invite.
+     */
+    private fun pair(role: String, block: suspend (step: (PairingStep) -> Unit) -> Boolean) {
         if (pairing?.isActive == true) return
         dismissNotice()
         pairing = attempt("Pairing failed") {
             setPairing(PairingState.Busy)
+            saved = null
+            var reached: PairingStep? = null
+            val at = { reached?.doing ?: "starting" }
             try {
-                notify(if (block()) "Paired" else "Pairing declined")
+                val accepted = block { reached = it }
+                Log.i(TAG, "$role: ${if (accepted) "paired" else "declined"}")
+                if (accepted) saved?.let { done -> _state.update { it.copy(justPaired = done.key.toHex()) } }
+                notify(if (accepted) "Paired" else "Pairing declined")
+            } catch (e: CancellationException) {
+                Log.i(TAG, "$role: cancelled while ${at()}")
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "$role: failed while ${at()}: ${e.javaClass.simpleName}: ${e.message}")
+                throw e
             } finally {
                 decision = null
+                saved = null
                 setPairing(PairingState.Idle)
             }
         }
     }
 
     private suspend fun save(peer: NewPeer) {
+        val existed = store.hasPeer(peer.peerStatic)
         store.savePeer(peer.peerStatic, peer.pairSecret, cleanName(peer.displayName))
-        _state.update { it.copy(justPaired = peer.peerStatic.toHex()) }
+        saved = Saved(peer.peerStatic.copyOf(), existed)
+    }
+
+    /**
+     * Undo [save]: the other phone hung up before it had the answer, so it
+     * isn't paired. A chat that was here before stays, as unpaired.
+     */
+    private suspend fun forget(publicKey: ByteArray) {
+        val undo = saved?.takeIf { it.key.contentEquals(publicKey) } ?: return
+        saved = null
+        if (undo.existed) {
+            store.markUnpaired(publicKey)
+        } else {
+            val files = store.deletePeer(publicKey)
+            withContext(Dispatchers.IO) { files.forEach(spool::delete) }
+        }
     }
 
     /** The screen has opened the chat with the phone that just paired. */
@@ -859,6 +904,8 @@ class Messenger private constructor(private val application: Application) {
         .ifEmpty { "Unnamed phone" }
 
     companion object {
+        private const val TAG = "Pairline"
+
         /** A refusal this soon after the user tapped Connect is reported to them. */
         private const val ASKED_RECENTLY_MS = 15_000L
 

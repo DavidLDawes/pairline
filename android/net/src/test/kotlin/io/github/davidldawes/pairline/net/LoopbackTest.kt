@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -50,6 +51,10 @@ class LoopbackTest {
 
         fun save(peer: NewPeer) {
             secrets[key(peer.peerStatic)] = peer.pairSecret.copyOf()
+        }
+
+        fun forget(peerStatic: ByteArray) {
+            secrets.remove(key(peerStatic))
         }
 
         override fun pairSecret(peerStatic: ByteArray): ByteArray? = secrets[key(peerStatic)]
@@ -134,6 +139,56 @@ class LoopbackTest {
     @Test
     fun declineStoresNothing() = test {
         assertEquals(false to false, pair(accept = false))
+        assertFalse(ann.isPaired)
+        assertFalse(bob.isPaired)
+    }
+
+    /** Bob joins, and [decide] or [save] hang him up; returns how Ann's side ended. */
+    private suspend fun CoroutineScope.bobHangsUp(
+        decide: suspend (Job) -> Boolean,
+        save: suspend (Job, NewPeer) -> Unit = { _, peer -> ann.save(peer) },
+    ): Throwable? {
+        val invite = CompletableDeferred<String>()
+        val joining = CompletableDeferred<Job>()
+        val hosting = async {
+            runCatching {
+                hostPairing(
+                    server(), listOf("127.0.0.1"), ann.device, { invite.complete(it) },
+                    { decide(joining.await()) }, { save(joining.await(), it) }, ann::forget,
+                )
+            }
+        }
+        val asked = CompletableDeferred<Unit>()
+        joining.complete(launch { joinPairing(invite.await(), bob.device, { asked.complete(Unit) }, save = bob::save) })
+        asked.await()
+        return hosting.await().exceptionOrNull()
+    }
+
+    @Test
+    fun joinerHangingUpEndsTheHostsQuestion() = test {
+        val failure = withTimeout(5_000) {
+            bobHangsUp(decide = { bob ->
+                bob.cancelAndJoin()
+                awaitCancellation()
+            })
+        }
+        assertTrue(failure is PairingAbandoned)
+        assertFalse(ann.isPaired)
+        assertFalse(bob.isPaired)
+    }
+
+    @Test
+    fun hostForgetsAPairingTheJoinerHungUpOn() = test {
+        // Bob hangs up after Ann accepts, while she stores the pairing.
+        var saved = false
+        val failure = bobHangsUp({ true }) { bob, peer ->
+            ann.save(peer)
+            saved = true
+            bob.cancelAndJoin()
+            delay(500)
+        }
+        assertTrue(saved)
+        assertTrue(failure is PairingAbandoned)
         assertFalse(ann.isPaired)
         assertFalse(bob.isPaired)
     }

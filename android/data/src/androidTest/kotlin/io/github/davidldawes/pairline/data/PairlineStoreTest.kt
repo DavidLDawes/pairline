@@ -122,6 +122,7 @@ class PairlineStoreTest {
         // Unpaired by the other phone: the chat stays, nothing can connect.
         store.markUnpaired(bob)
         assertNull(store.pairSecret(bob))
+        assertTrue(store.hasPeer(bob))
         assertEquals(listOf(ann.toList()), store.peerSecrets().map { it.publicKey.toList() })
         assertEquals(listOf("Ann's phone"), store.peers().first().map { it.displayName })
         assertTrue(store.conversations().first().single { it.displayName == "Bob" }.unpaired)
@@ -135,6 +136,7 @@ class PairlineStoreTest {
         val files = store.deletePeer(ann)
         assertEquals(listOf(id(2).toList()), files.map { it.toList() })
         assertNull(store.pairSecret(ann))
+        assertFalse(store.hasPeer(ann))
         assertEquals(listOf("Bob"), store.conversations().first().map { it.displayName })
         assertEquals(listOf("from Bob"), bodies())
     }

@@ -29,10 +29,11 @@ block phone-to-phone traffic (`docs/design.md`, "Network quirks").
   Try Retry, Delete and image previews on a real phone, with camera photos.
 - The "Pair a phone" button's label is missing from `uiautomator` dumps on
   Android 8 and 17, so check it with TalkBack.
-- Once, between emulators, the host stored a new pairing but the joiner did
-  not, and the joiner's error had gone before it was read. Pairing again
-  worked. Find out what the joiner saw (perhaps log pairing failures without
-  secrets), and consider how a host learns the joiner gave up.
+- Pairing failures are logged now (tag `Pairline`). If a host is ever left
+  alone paired again, read the joiner's log for where it stopped. The one
+  case still unhandled is a joiner failing after it reads the decision:
+  nothing tells the host. Fixing that would need a confirmation message and a
+  new pairing prologue.
 - The `data` tests need a device, so CI doesn't run them. Consider an emulator
   job.
 - Scan a pairing code with a real phone's camera, between two real phones, in

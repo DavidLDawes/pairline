@@ -107,6 +107,15 @@ The joiner stores the peer only on `accepted = true` with a 32-byte
 `pair_secret`; any other message is an error. (A wrong secret fails only at
 the host, so the joiner cannot otherwise tell.)
 
+The joiner sends nothing after message 3, so the host reads the connection
+while its user decides: if it ends, the joiner has given up (its user
+cancelled, it timed out or it lost the network). The host then stops
+without storing anything or sending a decision. The host stores an accepted
+peer before sending the decision; if the connection ends before the decision
+can be sent, the host removes what it stored. Nothing tells the host that the
+joiner stored the peer, so a joiner that fails after reading the decision
+leaves the host alone paired; pairing again replaces it.
+
 Version 1 derived `pair_secret` from the handshake hash. Noise doesn't
 promise that the hash is secret, so version 2 has the host choose the secret
 and send it encrypted.
