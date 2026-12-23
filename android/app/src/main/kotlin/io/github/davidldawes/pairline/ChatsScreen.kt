@@ -77,7 +77,8 @@ fun ChatsScreen(
     floatingActionButton = {
         ExtendedFloatingActionButton(
             onClick = pair,
-            icon = { Icon(Icons.Default.Add, contentDescription = null) },
+            // Labelled here because the button hides its text from screen readers.
+            icon = { Icon(Icons.Default.Add, contentDescription = "Pair a phone") },
             text = { Text("Pair a phone") },
         )
     },

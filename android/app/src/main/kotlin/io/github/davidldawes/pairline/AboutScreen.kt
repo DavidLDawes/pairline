@@ -64,6 +64,13 @@ fun AboutScreen(back: () -> Unit, licences: () -> Unit) = Scaffold(
                 "interrupted transfer can carry on later.",
         )
         Topic(
+            "When the phone is locked",
+            "While a phone is connected, Pairline keeps running in the background. Some phones stop apps soon " +
+                "after the screen goes off, so Pairline also keeps this phone awake, which uses some battery. " +
+                "To save it, turn off Stay connected when locked in a chat's menu: that chat may then disconnect " +
+                "until you open Pairline again. A file that is moving always keeps the phone awake.",
+        )
+        Topic(
             "Open source",
             "Pairline is free software under the Mozilla Public License 2.0. It is built on open-source " +
                 "libraries, among them the snow Noise library, RustCrypto's ML-KEM, BLAKE3, SQLCipher, " +

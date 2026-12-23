@@ -9,19 +9,11 @@ import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.FileProvider
-import io.github.davidldawes.pairline.data.FileState
-import io.github.davidldawes.pairline.net.FileExchange
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.runtime.produceState
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -60,19 +52,33 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
+import io.github.davidldawes.pairline.data.FileState
+import io.github.davidldawes.pairline.net.FileExchange
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** One conversation. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -109,9 +115,19 @@ fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: Snackbar
     LaunchedEffect(newestIncoming, resumed) {
         if (resumed && newestIncoming != null) model.markRead(key, newestIncoming)
     }
-    // Follow new texts, unless the user has scrolled back to read.
+    // Follow new texts, unless the user has scrolled back to read. Judged when
+    // a scroll ends, not when texts arrive: several may come at once, say with
+    // the app in the background, and leave the list that many items behind.
+    var following by remember(key) { mutableStateOf(true) }
+    LaunchedEffect(list) {
+        snapshotFlow { list.isScrollInProgress }.collect { if (!it) following = list.firstVisibleItemIndex <= 1 }
+    }
+    var newest by remember(key) { mutableStateOf<Long?>(null) }
     LaunchedEffect(lines.lastOrNull()?.id) {
-        if (list.firstVisibleItemIndex <= 1) list.animateScrollToItem(0)
+        val last = lines.lastOrNull() ?: return@LaunchedEffect
+        val justSent = last.mine && newest != null
+        newest = last.id
+        if (following || justSent) list.animateScrollToItem(0)
     }
 
     Scaffold(
@@ -376,14 +392,8 @@ private fun ChatMenu(peer: PeerRow, state: UiState, model: Messenger) {
 /** Auto-accept and the connection items, for a phone still paired. */
 @Composable
 private fun ConnectionItems(peer: PeerRow, state: UiState, model: Messenger, close: () -> Unit, askAddress: () -> Unit) {
-    DropdownMenuItem(
-        text = { Text("Auto-accept files") },
-        trailingIcon = { Checkbox(checked = peer.autoAcceptFiles, onCheckedChange = null) },
-        onClick = {
-            close()
-            model.setAutoAcceptFiles(peer, !peer.autoAcceptFiles)
-        },
-    )
+    CheckItem("Auto-accept files", peer.autoAcceptFiles) { close(); model.setAutoAcceptFiles(peer, it) }
+    CheckItem("Stay connected when locked", peer.stayConnected) { close(); model.setStayConnected(peer, it) }
     if (peer.key in state.connected) {
         DropdownMenuItem(text = { Text("Disconnect") }, onClick = { close(); model.disconnect(peer) })
     } else {
@@ -395,6 +405,18 @@ private fun ConnectionItems(peer: PeerRow, state: UiState, model: Messenger, clo
         DropdownMenuItem(text = { Text("Connect by address…") }, onClick = { close(); askAddress() })
     }
 }
+
+/** A menu item with a checkbox. The item itself says whether it's checked: screen readers don't get that from a checkbox that takes no taps. */
+@Composable
+private fun CheckItem(label: String, checked: Boolean, onChange: (Boolean) -> Unit) = DropdownMenuItem(
+    text = { Text(label) },
+    trailingIcon = { Checkbox(checked = checked, onCheckedChange = null) },
+    onClick = { onChange(!checked) },
+    modifier = Modifier.semantics {
+        role = Role.Checkbox
+        toggleableState = ToggleableState(checked)
+    },
+)
 
 @Composable
 private fun RenameDialog(peer: PeerRow, onDismiss: () -> Unit, onRename: (String) -> Unit) {

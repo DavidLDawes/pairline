@@ -1,37 +1,33 @@
 # Work in progress
 
-Hand-off notes from the 2026-12-20 session. `CLAUDE.md` has the project
-status; this file tracks only what is left from that session. Steps are in the
-recommended order. PR #5 is merged, and the local build and the app's first run
-are checked (results are in `CLAUDE.md`).
+What is left before phase 1 is finished. `CLAUDE.md` has the project status and
+the results so far.
 
-## 1. Next: real phones, then the security review
+## 1. Next: a second real phone, then the security review
 
 Phase 1's build order is complete up to the external security review
-(`docs/design.md`). Most of what is left below needs real phones.
+(`docs/design.md`). One phone has been tested; these need two:
+
+- Join a hotspot from a phone, on Android 10+ and by hand on Android 8 or 9:
+  how long it takes, and whether the joiner keeps its own Wi-Fi.
+- Discovery between two phones, with the higher-ID phone connecting first, and
+  on Android 13 or older, which resolves with the old `resolveService` API.
+- Discovery over a hotspot. It failed between the moto g and the PC, for
+  reasons not yet known; between emulators it worked.
+- Scan a code from phone to phone, in good and dim light.
 
 ## 2. Smaller follow-ups
 
-- Try the hotspot on real phones: as host and as joiner, with and without
-  Wi-Fi, how long joining takes, and whether the host keeps its own Wi-Fi.
-  Joining by hand on Android 8 or 9 has only been tried up to the Settings
-  step, because that emulator can't see another one's hotspot.
-- Test discovery between two real phones, with the higher-ID phone connecting
-  first, and on Android 13 or older, which resolves with the old
-  `resolveService` API.
+- Battery: "Stay connected when locked" cost about 1-2% an hour in a one-hour
+  run. An overnight run would give a firmer figure.
+- Try Retry and Delete for files on a real phone.
+- Try the app with TalkBack by ear. Only the accessibility tree has been
+  checked.
 - Texts beyond the latest 500 in a chat are stored but not shown; add paging
   if chats get that long.
-- Try the chat screens on the real phone: the keyboard, the back gesture,
-  TalkBack and a large font size. Send files between the phone and an
-  emulator, and time a large one over real Wi-Fi.
 - Detect a VPN that captures LAN traffic and tell the user (design,
   "Network quirks").
-- Try the foreground service and notifications on the real phone, including
-  a long transfer with the screen off and the lock-screen privacy.
 - Files: sent files are kept as a second copy until the user deletes them.
-  Try Retry, Delete and image previews on a real phone, with camera photos.
-- The "Pair a phone" button's label is missing from `uiautomator` dumps on
-  Android 8 and 17, so check it with TalkBack.
 - Pairing failures are logged now (tag `Pairline`). If a host is ever left
   alone paired again, read the joiner's log for where it stopped. The one
   case still unhandled is a joiner failing after it reads the decision:
@@ -39,11 +35,6 @@ Phase 1's build order is complete up to the external security review
   new pairing prologue.
 - The `data` tests need a device, so CI doesn't run them. Consider an emulator
   job.
-- Scan a pairing code with a real phone's camera, between two real phones, in
-  good and bad light. So far a real phone has only shown a code, to an emulator
-  scanning through a PC webcam.
-- Check hybrid handshake speed and app size on a real phone.
-- A release APK has only run on emulators; try one on a real phone.
 - The AboutLibraries plugin resolves the app's classpaths at configuration
   time, which Gradle warns slows builds. Look again when it updates.
 - Optional: on the machine used before the hand-off, rustup is installed per user

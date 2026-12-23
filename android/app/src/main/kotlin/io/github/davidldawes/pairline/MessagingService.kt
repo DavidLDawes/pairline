@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 package io.github.davidldawes.pairline
 
+import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -21,13 +23,18 @@ import kotlinx.coroutines.launch
 /**
  * Keeps Pairline running while any paired phone is connected, so that chats
  * and file transfers carry on, and texts still arrive, with the app in the
- * background. [Messenger] starts it while the app is on screen; it stops
+ * background, and keeps the phone awake for them when [Messenger.keepAwake]
+ * says so. [Messenger] starts it while the app is on screen; it stops
  * itself when the last connection closes. Its notification says who is
  * connected and can disconnect them all.
  */
 class MessagingService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var watching: Job? = null
+    private val wakeLock by lazy {
+        getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Pairline:connected")
+            .apply { setReferenceCounted(false) }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -38,6 +45,7 @@ class MessagingService : Service() {
         ServiceCompat.startForeground(this, Notifications.SERVICE_ID, notifications.connection(describe(messenger.state.value)), TYPE)
         if (intent?.action == ACTION_DISCONNECT) messenger.disconnectAll()
         if (watching == null) {
+            scope.launch { messenger.keepAwake.collect(::stayAwake) }
             watching = scope.launch {
                 messenger.state.map { if (it.connected.isEmpty()) null else describe(it) }.distinctUntilChanged().collect { text ->
                     if (text == null) {
@@ -57,7 +65,16 @@ class MessagingService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
+        stayAwake(false)
         super.onDestroy()
+    }
+
+    // No timeout: it lasts as long as the connection, which keep-alives end
+    // soon after the other phone goes, and Android drops it with the process.
+    // Lint can't see that onDestroy releases it.
+    @SuppressLint("WakelockTimeout", "Wakelock")
+    private fun stayAwake(on: Boolean) {
+        if (on) wakeLock.acquire() else if (wakeLock.isHeld) wakeLock.release()
     }
 
     private fun describe(state: UiState): String {

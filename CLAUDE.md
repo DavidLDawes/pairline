@@ -51,9 +51,9 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 - Keep `p2p-core` sans-IO and free of platform code. Key material in `zeroize` types; Kotlin clears `ByteArray` keys after use and never puts keys in `String`s.
 - New Rust dependencies must pass `cargo deny check`.
 
-## Status (as of 2026-12-22)
+## Status (as of 2026-12-23)
 
-**Hand-off in progress:** read `WIP.md` first. It lists what's left from the 2026-12-20 session, in order. Delete it once caught up.
+`WIP.md` lists what's left, in order. Delete it once caught up.
 
 Done:
 - Rust core: keys, framing, QR pairing (v2: the host's `PairDecision` carries a random `pair_secret`), sessions with rekeying; 36 tests, clippy clean, cargo-deny clean.
@@ -93,11 +93,18 @@ Done:
 - File actions (2026-12-22): a failed send has Retry (not when the other user declined or deleted it); every file has Delete, which removes its bytes and keeps the line as "Deleted", so a repeated offer is refused. Deleting a file that is still moving stops it between chunks and tells the other phone with `FileReject`, which now goes both ways (`docs/protocol.md`, "Withdrawing"); a sender that isn't connected tells it on the next connection. Whole image files show a preview (downsampled, EXIF orientation applied, none above 50 MB or 100 megapixels; `Thumbnails.kt`, `androidx.exifinterface`). No schema change: `FileState.DELETED` is a new value. Loopback tests cover deleting on either side mid-transfer and a waiting file; device tests cover the queries (both pass on API 26 and 37.1). Checked between an API 26 and an API 37.1 emulator: previews on both (a JPEG tagged to rotate shown upright), deleting a 300 MB transfer mid-way on either side, deleting while disconnected on either side, and Retry after a failure; the session stayed up each time. No crashes.
 - Pairing failures (2026-12-22): the host reads the connection while its user decides, so a joiner that cancels, times out, quits or loses the network ends the host's question at once ("the other phone stopped pairing"), and nothing is stored. A pairing the host has stored but couldn't send is undone: a new chat is deleted, and an existing one is marked unpaired. Both sides log how each pairing ended and the step it reached (`PairingStep`), with exception types and messages only. The chat opens after the pairing finishes, not when it is stored. Loopback tests cover the joiner hanging up during the question and during the save. Checked between an API 26 host and an API 37.1 joiner: Cancel and a force-stop on the joiner each ended the host's question within about a second; pairing again then worked and carried a text. The log also showed what an earlier failed scan had hit: the emulator's port forward closed the connection before the host got anything.
 - Hotspot fallback (2026-12-22): "Use my hotspot" on the pairing screen starts a `LocalOnlyHotspot` (`net/Hotspot.kt`) and shows a code that also carries its name, password and the session port (invite fields `w`, `wk`, `ws`, `sp`; old builds ignore them, so no prologue bump). Android 10+ joins from the app with `WifiNetworkSpecifier`; Android 8 and 9 show the name and password to join in Settings. It stays on, with a Stop or Leave row on the chat list, and ending it tells phones connected over it first. Paired phones reconnect the same way. Hosting needs `NEARBY_WIFI_DEVICES`, or location permission and Location on before Android 13. Checked between two API 37.1 emulators with linked Wi-Fi: pairing, texts both ways, pairing again, refusing Android's prompt, Cancel, Leave and Stop, each side told within seconds and the host back on its Wi-Fi. On API 26: hosting up to showing the code, the Location message, and joining by hand with the connection routed through the PC. No crashes. Not tried: real phones, a joiner on API 26 really on the hotspot, API 29–36.
+- Single-phone tests (2026-12-22/23): the release build on the moto g (2026), Android 16, large text, against `HostPeer` on the PC and an emulator. No crashes.
+  - Worked: pairing over Wi-Fi (handshake about 0.2 s), scanning a code on the PC's screen in normal light, a 300 MB file and a camera photo (preview upright), notifications, the keyboard and Back, upgrading in place.
+  - Hosting a hotspot, the PC joining: a code in 5–7 s, pairing and a waiting text, a 300 MB file at 3.3–4.1 MiB/s, 8 minutes connected, Stop told the PC at once.
+  - Fixed: Motorola froze the app about 25 s after the screen went off and the connection dropped. `MessagingService` now holds a partial wake lock ("Stay connected when locked", per peer, on by default; always while a file moves; `docs/design.md`, "Lifecycle"). Database version 6 (`peers.stay_connected`). Unplugged and locked, the connection held for over an hour; with the setting off the app was frozen after 24 s.
+  - Fixed: transfers crossed the main thread and redrew the chat for every chunk (300 MB went from 4.7 to 8.4 MiB/s; 6.0 with the screen off). Reading a chat re-advertised the phone. The chat didn't follow texts that came while it was away.
+  - Fixed: "Pair a phone" had no label for screen readers, nor did the menu's checkboxes say whether they were checked. Checked in the accessibility tree on an emulator, not by ear.
+  - Release builds keep exception class names, so logs name them.
 - Fuzzing (2026-12-22): `session_payloads` ran 15 minutes (121,950 runs, ASan) with no findings.
 - Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
 
 Not yet verified:
-- Never run between two physical phones. One real phone has been tested: see "Real phone" above.
+- Never run between two physical phones. One real phone has been tested: see "Real phone" and "Single-phone tests" above.
 
 Local setup notes (Windows):
 - The MSVC Rust toolchain needs Visual Studio Build Tools with the C++ workload **and a Windows SDK**. Without the SDK, rustc can't locate MSVC's `link.exe` and falls back to Git's `/usr/bin/link`, failing with `link: extra operand`.
@@ -110,12 +117,14 @@ Local setup notes (Windows):
 - On API 26 the `virtualscene` camera shows a new wall image only from the second scan on: scan, cancel, scan again.
 - Real phone against an emulator: start the emulator with `-camera-back webcam0` (`emulator -webcam-list` names the webcams), show the code on the phone and hold it up to the webcam. The emulator reaches the phone's Wi-Fi address through the PC, but the phone can't reach the emulator, so the emulator must scan and connect. The PC must be on the phone's network: here Ethernet is a different network (192.168.88.x) from the Wi-Fi (10.0.0.x), so connect the PC's Wi-Fi too. On a gesture-navigation phone, swipes that start at the screen edge are Back; scroll from the middle, and close the keyboard with `keyevent 111`, not Back.
 - Discovery against a real phone with `HostPeer`: save the phone's invite (decode its QR code) to `<dir>/invite.txt`, run `./gradlew :net:testDebugUnitTest --tests '*HostPeer*' --rerun -PhostPeer=<dir> -PhostPeerMode=pair` and tap Accept on the phone. Then run it with `-PhostPeerMode=discover -PhostPeerAddress=<the PC's Wi-Fi address> -PhostPeerSeconds=<n>` and read `<dir>/log.txt`. From PowerShell, quote every `-P` argument: an unquoted IP address gets split. Windows Firewall must let the JDK's `java.exe` accept from the local subnet; here that took a temporary rule, removed afterwards. Text typed with `adb shell input text` gets extra words from the phone's keyboard when it has spaces, so test with text without spaces.
+- `HostPeer` without discovery: `-PhostPeerMode=connect -PhostPeerAddress=<phone>:47470` reconnects whenever the connection ends (the phone listens only while the app is open). Write `text <words>` or `file <path>` to `<dir>/send.txt` to make it send. It logs handshake times and file speeds.
+- Does the phone freeze the app? `adb logcat -d | grep freezing` shows `moto_freezer`; `adb shell dumpsys power | grep Pairline` shows the wake lock. For battery use, take the starting charge from `dumpsys batterystats --history` at the moment of unplugging: the counter in `dumpsys battery` moves in steps of about 1%.
 - cargo-fuzz doesn't link with MSVC (`__start___sancov_pcs` unresolved). Run it in Docker instead: mount the repo read-only, copy it without `core/target` and `android`, then `cargo install cargo-fuzz --locked` and `cargo fuzz run <target> /work/corpus -- -max_total_time=900` in `rustlang/rust:nightly`.
 - Scanning between emulators: use an AVD whose back camera is `virtualscene`. Screenshot the host's code, decode it, change the invite's `a=` to `10.0.2.2`, forward its `p=` port to the host, and draw it as a new QR image (code in the top three quarters, clear of the table). Then `adb emu virtualscene-image wall <full path>` (a new file name each time; the emulator caches by name) and `adb emu automation play <sdk>/emulator/resources/macros/Walk_to_image_room` to aim the camera.
 
 ## Next steps
 
-1. Phase 1's build order (`docs/design.md`) is done up to its last step, the external security review. First, try what only emulators have tested on real phones (`WIP.md`).
+1. Phase 1's build order (`docs/design.md`) is done up to its last step, the external security review. The tests that need a second real phone are in `WIP.md`.
 
 ## Open questions (owner: David)
 
