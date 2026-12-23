@@ -1,5 +1,8 @@
 name: Android
 
+# Actions are pinned to commits, since a tag can be moved. To update one, take
+# the commit of its newest release and change the comment too.
+
 on:
   push:
     branches: [main]
@@ -12,25 +15,26 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 21
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       # Gradle plugins sometimes fail to download (twice so far: "Plugin ...
       # was not found in any of the following sources"), and a re-run has
@@ -53,7 +57,7 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon :net:testDebugUnitTest :app:testPlayDebugUnitTest :app:lintPlayDebug :core-bindings:lintDebug :data:lintDebug :net:lintDebug assemblePlayDebug assembleFossDebug
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: debug-apks
           path: android/app/build/outputs/apk/**/*.apk

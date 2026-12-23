@@ -18,10 +18,10 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
   - `about.toml`, `about.hbs` — cargo-about config and template for the app's Rust licence list (`android/app/src/main/assets/rust-licenses.json`, checked in; CI checks it is current).
 - `android/` — Gradle project (AGP 9.1.1 with built-in Kotlin, so no `kotlin-android` plugin; Kotlin 2.3.20; Compose BOM 2026.09.00; minSdk 26, targetSdk/compileSdk 37).
   - `app` — Compose UI (Navigation 3: `PairlineApp` hosts `ChatsScreen`, `ChatScreen`, `PairScreen`, `ThisPhoneScreen`, `AboutScreen`) over `Messenger`, the app-wide state and connections (one per process, `Messenger.get`); `MessagingService` (foreground service while connected) and `Notifications`; flavours `play` and `foss`.
-  - `core-bindings` — Exec tasks run `cargo ndk` (→ `src/main/jniLibs`) and `uniffi-bindgen` (→ `src/main/kotlin/generated`) before `preBuild`; both outputs are git-ignored. Uses JNA (`@aar`).
+  - `core-bindings` — `cargoNdkDebug` and `cargoNdkRelease` run `cargo ndk` (→ `build/generated/jniLibs`, one core per variant, paths remapped), and `uniffi-bindgen` (→ `src/main/kotlin/generated`, git-ignored) runs before `preBuild`. Uses JNA (`@aar`).
   - `data` — `KeyWrapper` (Keystore AES-256-GCM, StrongBox if present), `IdentityStore`, `PairlineStore` (Room 3 on SQLCipher: peers, pair secrets, texts, files, outbox; use `PairlineStore.get`). Schemas are checked in under `data/schemas`; a schema change needs a version bump and a migration.
   - `net` — `FramedConnection` (TCP + core framing; cancelling closes the socket), `Pairing` (`hostPairing`/`joinPairing`), `PeerConnection` (sessions, acks, keep-alive, rekey), `FileExchange` (offers, chunks, resume; bytes in a `FileSpool` under `filesDir/files`), `HostedHotspot`/`JoinedHotspot`, `SessionListener`, `lanAddresses`, `DiscoveryTags` and `LanDiscovery` (DNS-SD adverts with rotating tags). `HostPeer` (a test) stands in for a second phone; see "Real phone" below.
-- `.github/workflows/` — GitHub Actions: `rust.yml` (fmt, clippy, tests, cargo-deny, the Rust licence list) and `android.yml` (`net` and app tests, lint, both debug flavours).
+- `.github/workflows/` — GitHub Actions: `rust.yml` (fmt, clippy, tests, cargo-deny, the Rust licence list), `android.yml` (`net` and app tests, lint, both debug flavours) and `weekly.yml` (known vulnerabilities in crates and Android libraries). Actions are pinned to commits.
 - `server/` — empty until phase 2.
 
 ## Commands
@@ -50,6 +50,7 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 - Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the affected prologue (now `pairline-pair-v4`, `pairline-session-v2`).
 - Keep `p2p-core` sans-IO and free of platform code. Key material in `zeroize` types; Kotlin clears `ByteArray` keys after use and never puts keys in `String`s.
 - New Rust dependencies must pass `cargo deny check`.
+- New or updated Android dependencies and Gradle plugins need their hashes in `android/gradle/verification-metadata.xml` (README, "Changing a library or plugin version").
 
 ## Status (as of 2026-12-23)
 
@@ -62,6 +63,7 @@ Done:
 - UniFFI bindings generate cleanly for Kotlin.
 - Android skeleton: module layout, flavours, manifest permissions, backup exclusions, Keystore-wrapped identity, a screen showing the device ID.
 - CI is active: both workflows pass, and `assemblePlayDebug assembleFossDebug` builds in CI (cargo-ndk 4.1, NDK pinned as `ndk` in `libs.versions.toml`). A one-off failure resolving the Kotlin Compose plugin was fixed by re-running the job.
+- Builds (2026-12-23): Gradle checks every download by hash and CI actions are pinned to commits; `weekly.yml` looks for known vulnerabilities (its Android script was run locally: 164 libraries, one accepted). Each variant builds its own Rust core with `--locked`. Paths are remapped, so APKs no longer hold the builder's home folder: all four APKs from one `assembleDebug assembleRelease` run were searched. A release build signed with a debug key opened existing chats on an API 37.1 emulator. A wrong hash was seen to stop the build.
 - Design review applied to `docs/design.md`: per-direction discovery tags (include the sender's device ID), adjacent-window acceptance, instance-name rotation, one-way-discovery fallback, and replay handling for session message 1 (also in `docs/protocol.md`).
 - Local Windows build: all core checks pass and both debug APKs build (Rust 1.100.1, cargo-ndk 4.1.2, JDK 25).
 - QR pairing: the app shows the invite as a QR code and scans it with CameraX + ZXing (both flavours), camera prompt included. Checked end to end with an emulator's virtual-scene camera. The text invite is gone.
@@ -84,7 +86,7 @@ Done:
   - A launcher icon (adaptive, with a monochrome layer).
   - Checked between two API 37.1 emulators: upgrades from version 4 kept the chats; without Wi-Fi, connecting was refused; the refusal message; rename and clearing it; unpair (the other phone kept its chat, files deleted here), pairing again restored that chat, Delete chat removed it and its files; unpairing the last chat returned to the empty list. No crashes, nothing sensitive in logcat.
 - Release readiness (2026-12-22):
-  - Release builds: R8 and resource shrinking, LTO for the Rust core (a release core whenever a Gradle release task runs), signing from `pairline.keystore` properties outside the repo (unsigned without them, as F-Droid builds), and no Google-encrypted dependency blob in APKs. 10.7 MB each. Checked on two API 37.1 emulators, signed with a throwaway key: pairing by QR, texts both ways, a 3 MB file (SHA-256 matched after Save), background notifications and the foreground service, Disconnect's explanation, the licence screen. No crashes, no message text in logcat.
+  - Release builds: R8 and resource shrinking, LTO for the Rust core (each variant has its own core since 2026-12-23), signing from `pairline.keystore` properties outside the repo (unsigned without them, as F-Droid builds), and no Google-encrypted dependency blob in APKs. 10.7 MB each. Checked on two API 37.1 emulators, signed with a throwaway key: pairing by QR, texts both ways, a 3 MB file (SHA-256 matched after Save), background notifications and the foreground service, Disconnect's explanation, the licence screen. No crashes, no message text in logcat.
   - Licences: About → Open-source licences lists the Rust crates (from cargo-about, checked in) and the Android libraries (AboutLibraries plugin at build time, offline, with texts in `android/app/aboutlibraries/licenses`). Its strict mode fails the build on any licence not allowed for that library.
   - UniFFI's CLI is behind the `p2p-ffi` feature `bindgen`, so clap and the generator stay out of the Android library.
   - Noise test vectors: cacophony's (an independent Haskell implementation) for `Noise_XKpsk3` and `Noise_IKpsk2` with our suite, run through the same `NoiseParams` as the app (`p2p-core/src/noise_vectors.rs`). They match.

@@ -52,7 +52,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo deny check          # needs `cargo install cargo-deny`
 ```
 
-**Android app** (needs Android SDK + NDK, `cargo install cargo-ndk`, and the
+**Android app** (needs Android SDK + NDK, `cargo install cargo-ndk --version 4.1.2 --locked`, and the
 Android Rust targets):
 
 ```sh
@@ -74,7 +74,24 @@ The `core-bindings` module builds the Rust core for each ABI with `cargo-ndk`
 and generates the Kotlin bindings with UniFFI as part of the Gradle build. The
 NDK version is pinned as `ndk` in `android/gradle/libs.versions.toml`. Install
 that version first, because Gradle may not download it for you; the build then
-points `cargo-ndk` at it.
+points `cargo-ndk` at it. Each variant gets its own core, so a release APK never
+carries a debug one. Paths on the building machine are replaced in the library,
+and a release build fails if the home folder's path is still in it.
+
+**Changing a library or plugin version:** Gradle checks every download against
+`android/gradle/verification-metadata.xml` and stops at one it doesn't know. Add
+the new hashes from an empty Gradle home, since Gradle leaves out files it has
+already cached, and look through the diff:
+
+```sh
+cd android
+./gradlew -g /tmp/gradle-home --no-build-cache --rerun-tasks --write-verification-metadata sha256 \
+  :net:testDebugUnitTest :app:testPlayDebugUnitTest :app:lintPlayDebug :core-bindings:lintDebug \
+  :data:lintDebug :net:lintDebug assembleDebug assembleRelease :data:assembleDebugAndroidTest
+```
+
+Gradle only records the `aapt2` for the machine it runs on. After an Android
+Gradle plugin update, add the `linux`, `osx` and `windows` ones by hand.
 
 **On Windows**, the Rust toolchain needs Visual Studio Build Tools with the
 C++ workload and a Windows SDK. Run cargo from PowerShell or cmd: Git Bash's
@@ -82,7 +99,9 @@ C++ workload and a Windows SDK. Run cargo from PowerShell or cmd: Git Bash's
 
 **CI** (`.github/workflows/`) runs formatting, clippy, tests and `cargo deny`
 for the core, checks the app's list of Rust licences is current, runs the
-Android networking tests and builds both debug APKs on every pull request.
+Android networking tests and builds both debug APKs on every pull request. Once
+a week it also looks for newly reported vulnerabilities in the Rust crates and
+in the Android libraries (`.github/scripts/check-android-libraries.py`).
 
 ## Documents
 
