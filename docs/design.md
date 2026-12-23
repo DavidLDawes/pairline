@@ -160,7 +160,8 @@ The biggest platform constraint is Android 17's local-network permission. Apps t
 | `POST_NOTIFICATIONS` (runtime) | Notification for the foreground service and incoming messages | Android 13+ (API 33); granted automatically below | After first pairing |
 | `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE` | Sockets; know when Wi-Fi changes | All versions | Install time |
 | `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_REMOTE_MESSAGING` | Keep connections and transfers alive in the background | All versions; service types mandatory from Android 14 (API 34) | Install time |
-| `NEARBY_WIFI_DEVICES` (runtime) | Hotspot fallback | Android 13+; below that, likely `ACCESS_FINE_LOCATION` with location on (verify) | When the user picks Use my hotspot |
+| `NEARBY_WIFI_DEVICES` (runtime, NEARBY_DEVICES group) | Start a hotspot | Android 13+; below that `ACCESS_FINE_LOCATION`, with location turned on | When the user picks Use my hotspot; Android 17 has granted it already with `ACCESS_LOCAL_NETWORK` |
+| `CHANGE_WIFI_STATE`, `CHANGE_NETWORK_STATE` | Start a hotspot; join one | All versions | Install time |
 
 NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off connections. This app must also listen for inbound connections, so it needs the full permission anyway.
 
@@ -173,7 +174,10 @@ NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off conne
 
 **Network quirks**
 
-- **Client isolation** on guest, hotel and many office networks blocks phone-to-phone traffic. Detect it as a pairing timeout and offer **Use my hotspot**: A starts `LocalOnlyHotspot`, and the QR also carries the SSID and password so B joins with `WifiNetworkSpecifier`. This likely needs `NEARBY_WIFI_DEVICES` (verify).
+- **Client isolation** on guest, hotel and many office networks blocks phone-to-phone traffic. The pairing screen always offers **Use my hotspot**, and a joiner that can't reach the host is pointed to it. A starts a `LocalOnlyHotspot`, and the QR also carries its name, password and A's session port. B joins it with `WifiNetworkSpecifier` (Android 10+, for this app only, after a system prompt); on Android 8 and 9, which lack that, the user joins it in Settings. The hotspot stays on after pairing so the phones can talk, until the user taps Stop (or Leave on B); an attempt that comes to nothing stops it.
+  - Android picks a new name and password each time, so meeting again means scanning again. Paired phones do the same as new ones: pairing again keeps the chat and replaces the pair secret.
+  - Android doesn't say which address the hotspot has. It is the private IPv4 address on an interface that no joined network uses; Android 17 also lists the hotspot as a network, marked local.
+  - Many phones leave their own Wi-Fi while they run or join a hotspot, which drops sessions there until it ends.
 - **Several networks:** outgoing connections (sessions and pairing) are bound to a Wi-Fi or Ethernet `Network` (`Network.bindSocket`, in `LocalNetworks`), preferring the one with a route to the address, so traffic never leaks to mobile data; with neither, connecting fails with "this phone isn't on Wi-Fi". Still to do: detect VPNs that capture LAN traffic and tell the user.
 - **Addresses change:** the QR lists all current addresses (IPv4 and IPv6 non-link-local); reconnects always rediscover via NSD, never reuse stored IPs.
 - **NSD reliability** varies by vendor. Add a manual retry, and fall back to scanning a fresh QR, which carries the address.
@@ -310,7 +314,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 
 - **Unaudited libraries:** neither `snow` nor `ml-kem` has a formal third-party audit. Mitigate with official Noise test vectors, interop tests against a second implementation (for example Go `flynn/noise`), fuzzing, and an external review before release.
 - **Rust build complexity:** NDK toolchains, ABI splits and UniFFI version bumps cost time. If that outweighs the benefit, the fallback is pure Kotlin: a maintained Noise port on the JCA (X25519 and ChaCha20-Poly1305 are in Conscrypt), with the same protocol and wire format.
-- **Client isolation:** common on public and office Wi-Fi. The hotspot fallback covers it, at the cost of one more permission and a clumsier flow.
+- **Client isolation:** common on public and office Wi-Fi. The hotspot fallback covers it, at the cost of more permissions and a clumsier flow.
 - **Vendor NSD bugs:** the QR path doesn't depend on NSD, but reconnects do. Plan device-lab testing on Samsung, Xiaomi and Pixel.
 
 **Open questions**
@@ -328,7 +332,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 5. NSD discovery with rotating tags; `IKpsk2` reconnects. *(Done: checked between a real phone and a computer standing in for a second phone, including a tag rotation; not yet between two phones. Wire details are in protocol.md.)*
 6. Messaging UI, outbox and acks. *(Done.)*
 7. File transfer with resume. *(Done.)*
-8. Hotspot fallback, foreground service. *(Foreground service and notifications done; hotspot fallback not started.)*
+8. Hotspot fallback, foreground service. *(Done; the hotspot checked between emulators, not yet on real phones.)*
 9. External security review, then beta.
 
 Phases 2–4 follow the roadmap above. Each ends with its own security review before release.

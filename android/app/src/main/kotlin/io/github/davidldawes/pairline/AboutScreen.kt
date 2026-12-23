@@ -39,7 +39,7 @@ fun AboutScreen(back: () -> Unit, licences: () -> Unit) = Scaffold(
             "You pair two phones once, side by side, by scanning a code. After that they find each other " +
                 "on the same Wi-Fi and talk directly, end to end encrypted. There are no accounts and no " +
                 "servers: texts and files go only from one phone to the other, and only while both are on " +
-                "the same network.",
+                "the same network. Where the Wi-Fi keeps phones apart, one phone can start a hotspot for the two.",
         )
         Topic(
             "Encryption on the network",

@@ -2,16 +2,20 @@
 package io.github.davidldawes.pairline
 
 import android.app.Application
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
+import androidx.core.location.LocationManagerCompat
 import io.github.davidldawes.pairline.core.CoreException
 import io.github.davidldawes.pairline.core.Identity
 import io.github.davidldawes.pairline.core.PeerHello
+import io.github.davidldawes.pairline.core.WifiHotspot
 import io.github.davidldawes.pairline.core.deviceId
+import io.github.davidldawes.pairline.core.parseInvite
 import io.github.davidldawes.pairline.data.FileState
 import io.github.davidldawes.pairline.data.IdentityStore
 import io.github.davidldawes.pairline.data.PairlineStore
@@ -24,6 +28,9 @@ import io.github.davidldawes.pairline.net.FileSpool
 import io.github.davidldawes.pairline.net.OfferStatus
 import io.github.davidldawes.pairline.net.PairingStep
 import io.github.davidldawes.pairline.net.StoredIncoming
+import io.github.davidldawes.pairline.net.HostUnreachable
+import io.github.davidldawes.pairline.net.HostedHotspot
+import io.github.davidldawes.pairline.net.JoinedHotspot
 import io.github.davidldawes.pairline.net.LanDiscovery
 import io.github.davidldawes.pairline.net.LocalDevice
 import io.github.davidldawes.pairline.net.Nearby
@@ -120,19 +127,34 @@ data class FileLine(
 
 sealed interface PairingState {
     data object Idle : PairingState
-    data object Busy : PairingState
+    data class Busy(val doing: String = "Connecting…") : PairingState
 
     /** Joiner: camera on. [hint] replaces the usual instructions. */
     data class Scanning(val hint: String? = null) : PairingState
 
-    /** Host: showing [uri] as a QR code until someone joins. */
-    data class Inviting(val uri: String) : PairingState
+    /** Joiner before Android 10: the user joins the host's hotspot in Settings. */
+    data class JoinWifi(val ssid: String, val passphrase: String) : PairingState {
+        /** Without the password. */
+        override fun toString() = "JoinWifi"
+    }
+
+    /** Host: showing [uri] as a QR code until someone joins, over its hotspot if [hotspot]. */
+    data class Inviting(val uri: String, val hotspot: Boolean = false) : PairingState
 
     /** Host: the user must accept or decline. */
     data class Deciding(val name: String, val code: String) : PairingState
 
     /** Joiner: waiting for the host's user. */
     data class Waiting(val name: String, val code: String) : PairingState
+}
+
+/** A hotspot that links this phone to one the Wi-Fi keeps it apart from. */
+sealed interface HotspotState {
+    /** This phone runs it. */
+    data object Hosting : HotspotState
+
+    /** This phone joined the one [host] runs. */
+    data class Joined(val host: String) : HotspotState
 }
 
 data class UiState(
@@ -145,6 +167,7 @@ data class UiState(
     /** [peers] has been read from the database at least once. */
     val peersLoaded: Boolean = false,
     val pairing: PairingState = PairingState.Idle,
+    val hotspot: HotspotState? = null,
     val connecting: Set<String> = emptySet(),
     val connected: Set<String> = emptySet(),
     /** Paired phones seen on this network. */
@@ -202,6 +225,15 @@ class Messenger private constructor(private val application: Application) {
     private val connections = mutableMapOf<String, PeerConnection>()
     private val attachedAt = mutableMapOf<String, Long>()
     private var nearby: Map<String, List<Endpoint>> = emptyMap()
+
+    /** What discovery sees now, and where a hotspot's invite said its host is; both make [nearby]. */
+    private var discovered: List<Nearby> = emptyList()
+    private val invited = mutableMapOf<String, List<Endpoint>>()
+
+    /** The hotspot this phone runs, or the one it joined. */
+    private var hosted: HostedHotspot? = null
+    private var joined: JoinedHotspot? = null
+    private var joinedByHand: CompletableDeferred<Unit>? = null
     private val autoConnects = mutableMapOf<String, Job>()
 
     /** Peers the user disconnected; not reconnected until they are seen again or the user connects. */
@@ -216,7 +248,11 @@ class Messenger private constructor(private val application: Application) {
 
     init {
         scope.launch {
-            lanAddresses(application).collect { found -> _state.update { it.copy(lanAddresses = found) } }
+            lanAddresses(application).collect { found ->
+                _state.update { it.copy(lanAddresses = found) }
+                // After joining by hand, only the address tells that this phone has left.
+                if (joined == null) forgetInvited()
+            }
         }
         attempt("Could not load this phone's identity") {
             val id = withContext(Dispatchers.IO) {
@@ -335,7 +371,14 @@ class Messenger private constructor(private val application: Application) {
     }
 
     private fun onNearby(found: List<Nearby>) {
-        nearby = found.associate { it.publicKey.toHex() to it.endpoints }
+        discovered = found
+        refreshNearby()
+    }
+
+    private fun refreshNearby() {
+        // An invite's address counts only while listening, as discovery does.
+        val known = if (state.value.port != null) invited else emptyMap()
+        nearby = known + discovered.associate { it.publicKey.toHex() to it.endpoints + known[it.publicKey.toHex()].orEmpty() }
         _state.update { it.copy(nearby = nearby.keys, refusedBy = it.refusedBy intersect nearby.keys) }
         held.retainAll(nearby.keys)
         autoConnects.entries.removeAll { (key, job) -> (key !in nearby).also { gone -> if (gone) job.cancel() } }
@@ -401,11 +444,27 @@ class Messenger private constructor(private val application: Application) {
 
     fun host() = pair("hosting") { step ->
         val addresses = state.value.lanAddresses
-        if (addresses.isEmpty()) throw IOException("connect to Wi-Fi first")
+        if (addresses.isEmpty()) throw IOException("connect to Wi-Fi first, or use this phone's hotspot")
+        host(addresses, null, step)
+    }
+
+    /**
+     * Pair over this phone's own hotspot, for Wi-Fi that keeps phones apart.
+     * It stays on afterwards, so the phones can talk, until [endHotspot].
+     * Call once the permission for it is granted.
+     */
+    fun hostOnHotspot() = pair("hosting on a hotspot") { step ->
+        step(PairingStep.HOTSPOT)
+        setPairing(PairingState.Busy("Starting the hotspot…"))
+        val hotspot = hosted ?: startHotspot()
+        host(hotspot.addresses, hotspot.wifi, step)
+    }
+
+    private suspend fun host(addresses: List<String>, hotspot: WifiHotspot?, step: (PairingStep) -> Unit): Boolean =
         withServer(port = 0) { server ->
             hostPairing(
                 server, addresses, device,
-                onInvite = { setPairing(PairingState.Inviting(it)) },
+                onInvite = { setPairing(PairingState.Inviting(it, hotspot != null)) },
                 decide = { candidate ->
                     val answer = CompletableDeferred<Boolean>().also { decision = it }
                     setPairing(PairingState.Deciding(cleanName(candidate.hello.displayName), candidate.checkCode))
@@ -414,8 +473,63 @@ class Messenger private constructor(private val application: Application) {
                 save = ::save,
                 forget = ::forget,
                 step = step,
+                hotspot = hotspot,
+                sessionPort = if (hotspot != null) state.value.port else null,
             )
         }
+
+    private suspend fun startHotspot(): HostedHotspot {
+        // Before Android 13 this counts as using location (docs/design.md, "Permissions").
+        val location = application.getSystemService(LocationManager::class.java)
+        if (Build.VERSION.SDK_INT < 33 && !LocationManagerCompat.isLocationEnabled(location)) {
+            throw IOException("turn on Location first. This Android version needs it to start a hotspot; Pairline doesn't use it.")
+        }
+        var started: HostedHotspot? = null
+        val hotspot = HostedHotspot.start(application) {
+            // Also called, late, for one this app closed; by then there may be another.
+            if (started != null && hosted === started) {
+                stopHotspot()
+                notify("This phone's hotspot stopped")
+            }
+        }
+        started = hotspot
+        hosted = hotspot
+        _state.update { it.copy(hotspot = HotspotState.Hosting) }
+        return hotspot
+    }
+
+    /**
+     * The user stops this phone's hotspot, or leaves the other phone's.
+     * Phones connected over it are told first, or they would take a minute or
+     * more to notice.
+     */
+    fun endHotspot() {
+        if ((state.value.pairing as? PairingState.Inviting)?.hotspot == true) cancelPairing()
+        val own = hosted
+        val other = joined
+        val ends = own?.addresses.orEmpty() + invited.values.flatten().map { it.host }
+        val over = connections.values.filter { it.localAddress in ends || it.remoteAddress in ends }
+        forgetInvited()
+        scope.launch {
+            coroutineScope { over.forEach { launch { it.leave(PeerConnection.DISCONNECTED) } } }
+            // Unless it ended by itself meanwhile, and another one started.
+            if (hosted === own && joined === other) stopHotspot()
+        }
+    }
+
+    private fun stopHotspot() {
+        hosted?.close()
+        hosted = null
+        joined?.close()
+        joined = null
+        forgetInvited()
+        _state.update { it.copy(hotspot = null) }
+    }
+
+    private fun forgetInvited() {
+        if (invited.isEmpty()) return
+        invited.clear()
+        refreshNearby()
     }
 
     /** Turn the camera on. Call once the camera permission is granted. */
@@ -440,15 +554,66 @@ class Messenger private constructor(private val application: Application) {
     }
 
     private fun join(invite: String) = pair("joining") { step ->
-        joinPairing(
-            invite, device,
-            onCandidate = {
-                setPairing(PairingState.Waiting(cleanName(it.hello.displayName), it.checkCode))
-            },
-            binder = networks,
-            step = step,
-            save = ::save,
-        )
+        val info = parseInvite(invite)
+        val binder = info.hotspot?.let {
+            step(PairingStep.JOINING)
+            joinHotspot(it, cleanName(info.hostName))
+        } ?: networks
+        val paired = try {
+            joinPairing(
+                invite, device,
+                onCandidate = {
+                    setPairing(PairingState.Waiting(cleanName(it.hello.displayName), it.checkCode))
+                },
+                binder = binder,
+                step = step,
+                save = ::save,
+            )
+        } catch (e: HostUnreachable) {
+            val hint = when {
+                info.hotspot == null -> "If this Wi-Fi keeps phones apart, tap Use my hotspot on one of them."
+                joined == null -> "Check that this phone is on its hotspot, then scan its code again."
+                else -> throw e
+            }
+            throw IOException("couldn't reach the other phone. $hint", e)
+        }
+        val host = saved
+        val port = info.sessionPort
+        if (paired && host != null && port != null) {
+            invited[host.key.toHex()] = info.addrs.filter(Endpoint::isIpLiteral).map { Endpoint(it, port.toInt()) }
+            refreshNearby()
+        }
+        paired
+    }
+
+    /** Join the host's hotspot. Null if the user did it by hand, so it is an ordinary network. */
+    private suspend fun joinHotspot(wifi: WifiHotspot, host: String): JoinedHotspot? {
+        if (Build.VERSION.SDK_INT < 29) {
+            val done = CompletableDeferred<Unit>().also { joinedByHand = it }
+            setPairing(PairingState.JoinWifi(wifi.ssid, wifi.passphrase))
+            done.await()
+            setPairing(PairingState.Busy())
+            return null
+        }
+        stopHotspot()
+        setPairing(PairingState.Busy("Joining the hotspot of $host. Agree when Android asks."))
+        var current: JoinedHotspot? = null
+        val hotspot = JoinedHotspot.join(application, wifi) {
+            if (current != null && joined === current) {
+                stopHotspot()
+                notify("The hotspot of $host is gone")
+            }
+        }
+        current = hotspot
+        joined = hotspot
+        _state.update { it.copy(hotspot = HotspotState.Joined(host)) }
+        setPairing(PairingState.Busy())
+        return hotspot
+    }
+
+    /** The user has joined the hotspot in Settings; see [PairingState.JoinWifi]. */
+    fun joinedByHand() {
+        joinedByHand?.complete(Unit)
     }
 
     fun decide(accept: Boolean) {
@@ -470,7 +635,7 @@ class Messenger private constructor(private val application: Application) {
         if (pairing?.isActive == true) return
         dismissNotice()
         pairing = attempt("Pairing failed") {
-            setPairing(PairingState.Busy)
+            setPairing(PairingState.Busy())
             saved = null
             var reached: PairingStep? = null
             val at = { reached?.doing ?: "starting" }
@@ -478,19 +643,30 @@ class Messenger private constructor(private val application: Application) {
                 val accepted = block { reached = it }
                 Log.i(TAG, "$role: ${if (accepted) "paired" else "declined"}")
                 if (accepted) saved?.let { done -> _state.update { it.copy(justPaired = done.key.toHex()) } }
+                if (!accepted) stopIdleHotspot()
                 notify(if (accepted) "Paired" else "Pairing declined")
             } catch (e: CancellationException) {
                 Log.i(TAG, "$role: cancelled while ${at()}")
+                stopIdleHotspot()
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "$role: failed while ${at()}: ${e.javaClass.simpleName}: ${e.message}")
+                val cause = e.cause?.let { " (${it.javaClass.simpleName}: ${it.message})" }.orEmpty()
+                Log.w(TAG, "$role: failed while ${at()}: ${e.javaClass.simpleName}: ${e.message}$cause")
+                // This phone's own hotspot stays on for another try.
+                if (joined != null) stopIdleHotspot()
                 throw e
             } finally {
                 decision = null
+                joinedByHand = null
                 saved = null
                 setPairing(PairingState.Idle)
             }
         }
+    }
+
+    /** A pairing came to nothing: stop the hotspot, unless someone is connected and may be using it. */
+    private fun stopIdleHotspot() {
+        if (state.value.connected.isEmpty()) stopHotspot()
     }
 
     private suspend fun save(peer: NewPeer) {

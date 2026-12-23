@@ -63,6 +63,10 @@ class PeerConnection private constructor(
     val peerStatic: ByteArray = session.peerStatic()
     val peerHello: PeerHello = session.peerHello()
 
+    /** The IP addresses at each end, to tell which network it uses. */
+    val localAddress: String? get() = connection.localAddress
+    val remoteAddress: String? get() = connection.remoteAddress
+
     // Noise numbers its messages, so sealing and writing must happen together.
     private val sending = Mutex()
 

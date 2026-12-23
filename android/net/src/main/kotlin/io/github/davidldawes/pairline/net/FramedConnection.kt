@@ -24,6 +24,11 @@ class FramedConnection(private val socket: Socket) : Closeable {
     private val input = socket.getInputStream()
     private val output = socket.getOutputStream()
     private val decoder = FrameDecoder()
+
+    /** The IP addresses at each end. */
+    val localAddress: String? get() = socket.localAddress?.hostAddress
+    val remoteAddress: String? get() = socket.inetAddress?.hostAddress
+
     // About one full frame per read: each read is a call into the Rust decoder.
     private val buffer = ByteArray(64 * 1024)
 

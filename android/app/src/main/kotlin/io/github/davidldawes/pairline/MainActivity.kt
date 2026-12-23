@@ -44,6 +44,10 @@ class MainActivity : ComponentActivity() {
         if (granted) model.scan() else onRefused(Manifest.permission.CAMERA)
     }
 
+    private val askForHotspot = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
+        if (granted[HOTSPOT_PERMISSION] == true) model.hostOnHotspot() else onRefused(HOTSPOT_PERMISSION)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // The app only has a light theme, so always use dark system bar icons.
@@ -58,6 +62,7 @@ class MainActivity : ComponentActivity() {
                         model, lanAllowed,
                         onAllowLan = { askForLan.launch(LAN_PERMISSION) },
                         onScan = ::startScan,
+                        onHotspot = ::startHotspot,
                         openPeer = openPeer,
                         onOpened = { openPeer = null },
                     )
@@ -113,6 +118,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun startHotspot() {
+        if (checkSelfPermission(HOTSPOT_PERMISSION) == PackageManager.PERMISSION_GRANTED) {
+            model.hostOnHotspot()
+        } else if (Build.VERSION.SDK_INT >= 33) {
+            askForHotspot.launch(arrayOf(HOTSPOT_PERMISSION))
+        } else {
+            // Android 12 ignores a request for precise location alone.
+            askForHotspot.launch(arrayOf(HOTSPOT_PERMISSION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        }
+    }
+
     /** Once Android won't show the prompt again, Settings is the only way. */
     private fun onRefused(permission: String) {
         if (shouldShowRequestPermissionRationale(permission)) return
@@ -129,5 +145,9 @@ class MainActivity : ComponentActivity() {
         /** A peer's public key in hex: open its chat. */
         const val EXTRA_PEER = "io.github.davidldawes.pairline.PEER"
         private const val LAN_PERMISSION = Manifest.permission.ACCESS_LOCAL_NETWORK
+
+        /** Before Android 13 (API 33), starting a hotspot counts as using location. */
+        private val HOTSPOT_PERMISSION =
+            if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
     }
 }

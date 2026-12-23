@@ -68,6 +68,83 @@ pub struct PairingInvite {
     pub secret: Zeroizing<[u8; 32]>,
     /// Host display name, shown to the joiner before connecting.
     pub name: String,
+    /// The Wi-Fi hotspot the host runs for this pairing, for networks that
+    /// keep phones apart. The joiner joins it before connecting.
+    pub hotspot: Option<Hotspot>,
+    /// The port of the host's session listener, so the joiner can connect
+    /// after pairing without discovery. Sent with a hotspot.
+    pub session_port: Option<u16>,
+}
+
+/// A Wi-Fi network for the joiner to join: the host's local-only hotspot.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Hotspot {
+    /// Network name, 1 to 32 bytes.
+    pub ssid: String,
+    /// Empty for an open network.
+    pub passphrase: Zeroizing<String>,
+    pub security: HotspotSecurity,
+}
+
+/// Leaves out the passphrase.
+impl std::fmt::Debug for Hotspot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hotspot")
+            .field("ssid", &self.ssid)
+            .field("security", &self.security)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a hotspot is secured, as the joiner must ask for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotspotSecurity {
+    Open,
+    /// WPA2-Personal, also used for WPA2/WPA3 transition mode.
+    Wpa2,
+    /// WPA3-Personal (SAE) only.
+    Wpa3,
+}
+
+impl HotspotSecurity {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Wpa2 => "wpa2",
+            Self::Wpa3 => "wpa3",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "open" => Some(Self::Open),
+            "wpa2" => Some(Self::Wpa2),
+            "wpa3" => Some(Self::Wpa3),
+            _ => None,
+        }
+    }
+}
+
+/// Longest WPA3 passphrase accepted. WPA2 allows 8 to 63 printable ASCII characters.
+const MAX_PASSPHRASE: usize = 128;
+
+impl Hotspot {
+    fn check(&self) -> Result<()> {
+        let bad = |s: &str| s.chars().any(char::is_control);
+        if self.ssid.is_empty() || self.ssid.len() > 32 || bad(&self.ssid) {
+            return Err(Error::InvalidInvite("w"));
+        }
+        let len = self.passphrase.len();
+        let ok = match self.security {
+            HotspotSecurity::Open => len == 0,
+            HotspotSecurity::Wpa2 => (8..=63).contains(&len) && self.passphrase.is_ascii(),
+            HotspotSecurity::Wpa3 => (1..=MAX_PASSPHRASE).contains(&len),
+        };
+        if !ok || bad(&self.passphrase) {
+            return Err(Error::InvalidInvite("wk"));
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for PairingInvite {
@@ -76,14 +153,17 @@ impl std::fmt::Debug for PairingInvite {
             .field("addrs", &self.addrs)
             .field("port", &self.port)
             .field("name", &self.name)
+            .field("hotspot", &self.hotspot)
+            .field("session_port", &self.session_port)
             .finish_non_exhaustive()
     }
 }
 
 impl PairingInvite {
-    /// Encode as the QR payload: `pairline://pair?v=1&a=..&p=..&s=..&k=..&n=..`.
+    /// Encode as the QR payload: `pairline://pair?v=1&a=..&p=..&s=..&k=..&n=..`,
+    /// then `&w=..&wk=..&ws=..` with a hotspot and `&sp=..` with a session port.
     pub fn to_uri(&self) -> String {
-        format!(
+        let mut uri = format!(
             "{INVITE_SCHEME}v={}&a={}&p={}&s={}&k={}&n={}",
             self.version,
             self.addrs.join(","),
@@ -91,13 +171,26 @@ impl PairingInvite {
             B64.encode(self.host_static),
             B64.encode(self.secret.as_ref()),
             B64.encode(self.name.as_bytes()),
-        )
+        );
+        if let Some(h) = &self.hotspot {
+            uri += &format!(
+                "&w={}&wk={}&ws={}",
+                B64.encode(h.ssid.as_bytes()),
+                B64.encode(h.passphrase.as_bytes()),
+                h.security.code(),
+            );
+        }
+        if let Some(port) = self.session_port {
+            uri += &format!("&sp={port}");
+        }
+        uri
     }
 
     /// Parse a scanned QR payload.
     pub fn from_uri(uri: &str) -> Result<Self> {
         let query = uri.strip_prefix(INVITE_SCHEME).ok_or(Error::InvalidInvite("scheme"))?;
         let (mut v, mut a, mut p, mut s, mut k, mut n) = (None, None, None, None, None, None);
+        let (mut w, mut wk, mut ws, mut sp) = (None, None, None, None);
         for pair in query.split('&') {
             let (key, value) = pair.split_once('=').ok_or(Error::InvalidInvite("field"))?;
             match key {
@@ -107,6 +200,10 @@ impl PairingInvite {
                 "s" => s = Some(value),
                 "k" => k = Some(value),
                 "n" => n = Some(value),
+                "w" => w = Some(value),
+                "wk" => wk = Some(value),
+                "ws" => ws = Some(value),
+                "sp" => sp = Some(value),
                 _ => {} // ignore unknown fields from newer versions
             }
         }
@@ -153,6 +250,36 @@ impl PairingInvite {
                 .map_err(|_| Error::InvalidInvite("n"))?,
         )
         .map_err(|_| Error::InvalidInvite("n"))?;
+        let text = |value: Option<&str>, field: &'static str| -> Result<String> {
+            String::from_utf8(
+                B64.decode(value.unwrap_or_default())
+                    .map_err(|_| Error::InvalidInvite(field))?,
+            )
+            .map_err(|_| Error::InvalidInvite(field))
+        };
+        let hotspot = match w {
+            None => None,
+            Some(ssid) => {
+                let hotspot = Hotspot {
+                    ssid: text(Some(ssid), "w")?,
+                    passphrase: Zeroizing::new(text(wk, "wk")?),
+                    security: ws
+                        .and_then(HotspotSecurity::from_code)
+                        .ok_or(Error::InvalidInvite("ws"))?,
+                };
+                hotspot.check()?;
+                Some(hotspot)
+            }
+        };
+        let session_port = match sp {
+            None => None,
+            Some(sp) => Some(
+                sp.parse::<u16>()
+                    .ok()
+                    .filter(|&p| p != 0)
+                    .ok_or(Error::InvalidInvite("sp"))?,
+            ),
+        };
 
         Ok(Self {
             version,
@@ -161,6 +288,8 @@ impl PairingInvite {
             host_static,
             secret: Zeroizing::new(secret),
             name,
+            hotspot,
+            session_port,
         })
     }
 }
@@ -229,6 +358,8 @@ impl PairingHost {
             host_static: identity.public,
             secret: secret.clone(),
             name: hello.display_name.clone(),
+            hotspot: None,
+            session_port: None,
         };
         let host = Self {
             hs: Some(hs),
@@ -411,6 +542,8 @@ mod tests {
             host_static: [3u8; 32],
             secret: Zeroizing::new([5u8; 32]),
             name: "Ann's Pixel".into(),
+            hotspot: None,
+            session_port: None,
         }
     }
 
@@ -419,6 +552,57 @@ mod tests {
         let inv = invite();
         let parsed = PairingInvite::from_uri(&inv.to_uri()).unwrap();
         assert_eq!(parsed, inv);
+    }
+
+    #[test]
+    fn invite_with_a_hotspot_round_trips() {
+        for (security, passphrase) in [
+            (HotspotSecurity::Wpa2, "correct horse&battery=staple"),
+            (HotspotSecurity::Wpa3, "x"),
+            (HotspotSecurity::Open, ""),
+        ] {
+            let inv = PairingInvite {
+                addrs: vec!["192.168.49.1".into()],
+                hotspot: Some(Hotspot {
+                    ssid: "AndroidShare_1234 ☕".into(),
+                    passphrase: Zeroizing::new(passphrase.into()),
+                    security,
+                }),
+                session_port: Some(47470),
+                ..invite()
+            };
+            let uri = inv.to_uri();
+            assert!(!uri.contains("horse"), "the passphrase is encoded");
+            assert_eq!(PairingInvite::from_uri(&uri).unwrap(), inv);
+            assert!(!format!("{inv:?}").contains("horse"), "Debug hides the passphrase");
+        }
+    }
+
+    #[test]
+    fn invite_rejects_a_bad_hotspot() {
+        let base = invite().to_uri();
+        let ssid = B64.encode("net");
+        let pass = B64.encode("secret12");
+        for extra in [
+            format!("&w={ssid}&wk={pass}"),                             // no security
+            format!("&w={ssid}&wk={pass}&ws=wep"),                      // unknown security
+            format!("&w={ssid}&ws=wpa2"),                               // no passphrase
+            format!("&w={ssid}&wk={pass}&ws=open"),                     // open with a passphrase
+            format!("&w=&wk={pass}&ws=wpa2"),                           // empty name
+            format!("&w={}&wk={pass}&ws=wpa2", B64.encode([b'a'; 33])), // name too long
+            format!("&w={}&wk={pass}&ws=wpa2", B64.encode("a\nb")),     // control character
+            format!("&w={ssid}&wk={}&ws=wpa2", B64.encode([b'p'; 64])),
+            format!("&w={ssid}&wk={}&ws=wpa2", B64.encode("short12")),
+            format!("&w={ssid}&wk={}&ws=wpa2", B64.encode("pässword")),
+            format!("&w={ssid}&wk={}&ws=wpa3", B64.encode([b'p'; 129])),
+            "&sp=0".into(),
+            "&sp=70000".into(),
+        ] {
+            assert!(PairingInvite::from_uri(&(base.clone() + &extra)).is_err(), "{extra}");
+        }
+        // Old builds' invites carry neither, and newer fields are ignored.
+        let parsed = PairingInvite::from_uri(&(base + "&zz=1")).unwrap();
+        assert_eq!((parsed.hotspot, parsed.session_port), (None, None));
     }
 
     #[test]

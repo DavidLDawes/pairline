@@ -48,6 +48,7 @@ fun PairlineApp(
     lanAllowed: Boolean,
     onAllowLan: () -> Unit,
     onScan: () -> Unit,
+    onHotspot: () -> Unit,
     /** A chat to open now, from a notification; [onOpened] once it is. */
     openPeer: String? = null,
     onOpened: () -> Unit = {},
@@ -83,12 +84,13 @@ fun PairlineApp(
                     pair = { backStack.add(PairKey) },
                     thisPhone = { backStack.add(ThisPhoneKey) },
                     about = { backStack.add(AboutKey) },
+                    endHotspot = model::endHotspot,
                 )
             }
             entry<ChatKey> { key -> ChatScreen(key.peer, state, model, snackbar, back) }
             entry<PairKey> {
                 PairScreen(
-                    state, model, snackbar, onScan, back,
+                    state, model, snackbar, onScan, onHotspot, back,
                     opened = { peer ->
                         back()
                         backStack.add(ChatKey(peer))
