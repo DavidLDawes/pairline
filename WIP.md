@@ -5,14 +5,17 @@ status; this file tracks only what is left from that session. Steps are in the
 recommended order. PR #5 is merged, and the local build and the app's first run
 are checked (results are in `CLAUDE.md`).
 
-## 1. Next feature: the hotspot fallback
+## 1. Next: real phones, then the security review
 
-Chats, files, the foreground service and notifications work (see `CLAUDE.md`).
-Last in the phase 1 build order is the hotspot fallback for networks that
-block phone-to-phone traffic (`docs/design.md`, "Network quirks").
+Phase 1's build order is complete up to the external security review
+(`docs/design.md`). Most of what is left below needs real phones.
 
 ## 2. Smaller follow-ups
 
+- Try the hotspot on real phones: as host and as joiner, with and without
+  Wi-Fi, how long joining takes, and whether the host keeps its own Wi-Fi.
+  Joining by hand on Android 8 or 9 has only been tried up to the Settings
+  step, because that emulator can't see another one's hotspot.
 - Test discovery between two real phones, with the higher-ID phone connecting
   first, and on Android 13 or older, which resolves with the old
   `resolveService` API.

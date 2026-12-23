@@ -4,9 +4,12 @@ package io.github.davidldawes.pairline.net
 import io.github.davidldawes.pairline.core.PairingCandidate
 import io.github.davidldawes.pairline.core.PairingHost
 import io.github.davidldawes.pairline.core.PairingJoiner
+import io.github.davidldawes.pairline.core.WifiHotspot
 import io.github.davidldawes.pairline.core.parseInvite
 import java.io.IOException
 import java.net.ServerSocket
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
@@ -24,9 +27,14 @@ class NewPeer(val peerStatic: ByteArray, val pairSecret: ByteArray, val displayN
 /** The other phone hung up before the pairing finished. */
 class PairingAbandoned : IOException("the other phone stopped pairing")
 
+/** None of the addresses in the invite answered. */
+class HostUnreachable(cause: IOException) : IOException("couldn't reach the other phone", cause)
+
 /** How far a pairing got, for saying where one failed. No step involves secrets. */
 enum class PairingStep(val doing: String) {
+    HOTSPOT("starting the hotspot"),
     WAITING("waiting for the other phone"),
+    JOINING("joining the hotspot"),
     CONNECTING("connecting"),
     HANDSHAKE("in the handshake"),
     DECIDING("waiting for the decision"),
@@ -43,6 +51,10 @@ enum class PairingStep(val doing: String) {
  * hangs up first, this throws [PairingAbandoned]; if that happens after
  * [save] but before the joiner can have the answer, [forget] undoes it.
  * [step] hears how far it got.
+ *
+ * With a [hotspot], the invite has the joiner join it first; [addresses] are
+ * then this phone's on it, and [sessionPort] is where the joiner can connect
+ * once paired.
  */
 suspend fun hostPairing(
     server: ServerSocket,
@@ -53,8 +65,12 @@ suspend fun hostPairing(
     save: suspend (NewPeer) -> Unit,
     forget: suspend (peerStatic: ByteArray) -> Unit = {},
     step: (PairingStep) -> Unit = {},
+    hotspot: WifiHotspot? = null,
+    sessionPort: Int? = null,
 ): Boolean = server.use {
-    val host = device.withIdentity { PairingHost(it, addresses, server.localPort.toUShort(), device.hello) }
+    val host = device.withIdentity {
+        PairingHost(it, addresses, server.localPort.toUShort(), device.hello, hotspot, sessionPort?.toUShort())
+    }
     host.use {
         step(PairingStep.WAITING)
         onInvite(host.inviteUri())
@@ -189,5 +205,5 @@ private suspend fun connectToAny(endpoints: List<Endpoint>, binder: SocketBinder
             failure = e
         }
     }
-    throw failure
+    throw if (failure is SocketException || failure is SocketTimeoutException) HostUnreachable(failure) else failure
 }

@@ -6,7 +6,10 @@ import io.github.davidldawes.pairline.core.Identity
 import io.github.davidldawes.pairline.core.PeerHello
 import io.github.davidldawes.pairline.core.PeerStore
 import io.github.davidldawes.pairline.core.SessionInitiator
+import io.github.davidldawes.pairline.core.WifiHotspot
+import io.github.davidldawes.pairline.core.WifiSecurity
 import io.github.davidldawes.pairline.core.generateIdentity
+import io.github.davidldawes.pairline.core.parseInvite
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
@@ -191,6 +194,36 @@ class LoopbackTest {
         assertTrue(failure is PairingAbandoned)
         assertFalse(ann.isPaired)
         assertFalse(bob.isPaired)
+    }
+
+    @Test
+    fun inviteCarriesTheHotspot() = test {
+        val hotspot = WifiHotspot("AndroidShare_12", "x7k2m9p4q8w3e5r", WifiSecurity.WPA2)
+        val invite = CompletableDeferred<String>()
+        val hosting = async {
+            hostPairing(
+                server(), listOf("127.0.0.1"), ann.device, { invite.complete(it) }, { true }, ann::save,
+                hotspot = hotspot, sessionPort = 47470,
+            )
+        }
+        val info = parseInvite(invite.await())
+        assertEquals(hotspot, info.hotspot)
+        assertEquals(47470, info.sessionPort?.toInt())
+        assertTrue(joinPairing(invite.await(), bob.device, {}, save = bob::save))
+        assertTrue(hosting.await())
+    }
+
+    @Test
+    fun unreachableHostIsReportedAsSuch() = test {
+        val invite = CompletableDeferred<String>()
+        val hosting = launch { hostPairing(server(), listOf("127.0.0.1"), ann.device, { invite.complete(it) }, { true }, ann::save) }
+        val uri = invite.await()
+        hosting.cancelAndJoin()
+        try {
+            joinPairing(uri, bob.device, {}, save = bob::save)
+            fail("joined a host that was gone")
+        } catch (_: HostUnreachable) {
+        }
     }
 
     @Test

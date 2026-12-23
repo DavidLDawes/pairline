@@ -59,6 +59,7 @@ fun ChatsScreen(
     pair: () -> Unit,
     thisPhone: () -> Unit,
     about: () -> Unit,
+    endHotspot: () -> Unit,
 ) = Scaffold(
     topBar = {
         TopAppBar(
@@ -93,8 +94,11 @@ fun ChatsScreen(
                     Button(onClick = onAllowLan) { Text("Allow") }
                 }
             }
-        } else if (state.lanAddresses.isEmpty()) {
+        } else if (state.lanAddresses.isEmpty() && state.hotspot == null) {
             item { Hint("Not on Wi-Fi, so paired phones can't find this one.") }
+        }
+        state.hotspot?.let {
+            item { Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) { HotspotRow(it, endHotspot) } }
         }
         if (state.peers.isEmpty()) {
             item { Hint("No paired phones yet. Put two phones side by side and tap Pair a phone.") }

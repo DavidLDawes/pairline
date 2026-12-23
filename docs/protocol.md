@@ -61,6 +61,7 @@ The **host** shows a QR code; the **joiner** scans it.
 
 ```
 pairline://pair?v=1&a=<addrs>&p=<port>&s=<host static>&k=<secret>&n=<name>
+               [&w=<ssid>&wk=<passphrase>&ws=<security>] [&sp=<session port>]
 ```
 
 | Field | Meaning |
@@ -71,8 +72,19 @@ pairline://pair?v=1&a=<addrs>&p=<port>&s=<host static>&k=<secret>&n=<name>
 | `s` | Host static public key, base64url (no padding) |
 | `k` | One-time 32-byte secret, base64url (no padding) |
 | `n` | Host display name, UTF-8 then base64url (no padding) |
+| `w` | Optional: name of the host's Wi-Fi hotspot, 1–32 bytes of UTF-8, then base64url |
+| `wk` | With `w`: its passphrase, UTF-8 then base64url; empty for `ws=open` |
+| `ws` | With `w`: `wpa2` (8–63 ASCII characters; also WPA2/WPA3 transition mode), `wpa3` (1–128 bytes) or `open` |
+| `sp` | Optional: TCP port of the host's session listener |
 
-Unknown fields are ignored. The secret is valid for one handshake attempt,
+Unknown fields are ignored, so a build without hotspot support tries the
+addresses in `a` and fails to connect. With `w`, the joiner joins that network
+before connecting, and `a` holds the host's addresses on it. `sp` lets the
+joiner open a session at those addresses once paired, without discovery. The
+hotspot adds no trust: anyone on it still needs `k` to pair and a
+`pair_secret` for a session.
+
+The secret is valid for one handshake attempt,
 which must finish (message 3 read by the host) within 120 seconds of the
 invite being created; any failure burns it.
 

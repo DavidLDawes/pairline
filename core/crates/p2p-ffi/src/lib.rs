@@ -12,7 +12,7 @@ use p2p_core::discovery;
 use p2p_core::files;
 use p2p_core::framing;
 use p2p_core::keys::{self, StaticKeypair};
-use p2p_core::pairing::{self, PairingInvite};
+use p2p_core::pairing::{self, HotspotSecurity, PairingInvite};
 use p2p_core::proto::{self, Envelope, envelope::Body};
 use p2p_core::session::{self, Session};
 use zeroize::{Zeroize, Zeroizing};
@@ -207,12 +207,64 @@ pub struct HostDecision {
 
 // ---------- pairing ----------
 
-/// Fields of a scanned invite worth showing before connecting.
+/// How a hotspot is secured.
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiSecurity {
+    Open,
+    /// WPA2-Personal, also for WPA2/WPA3 transition mode.
+    Wpa2,
+    /// WPA3-Personal (SAE) only.
+    Wpa3,
+}
+
+impl From<WifiSecurity> for HotspotSecurity {
+    fn from(s: WifiSecurity) -> Self {
+        match s {
+            WifiSecurity::Open => Self::Open,
+            WifiSecurity::Wpa2 => Self::Wpa2,
+            WifiSecurity::Wpa3 => Self::Wpa3,
+        }
+    }
+}
+
+impl From<HotspotSecurity> for WifiSecurity {
+    fn from(s: HotspotSecurity) -> Self {
+        match s {
+            HotspotSecurity::Open => Self::Open,
+            HotspotSecurity::Wpa2 => Self::Wpa2,
+            HotspotSecurity::Wpa3 => Self::Wpa3,
+        }
+    }
+}
+
+/// The host's hotspot, carried in an invite. The passphrase is empty for an
+/// open network.
+#[derive(uniffi::Record, Clone)]
+pub struct WifiHotspot {
+    pub ssid: String,
+    pub passphrase: String,
+    pub security: WifiSecurity,
+}
+
+impl std::fmt::Debug for WifiHotspot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WifiHotspot")
+            .field("ssid", &self.ssid)
+            .field("security", &self.security)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Fields of a scanned invite worth knowing before connecting.
 #[derive(uniffi::Record)]
 pub struct InviteInfo {
     pub host_name: String,
     pub addrs: Vec<String>,
     pub port: u16,
+    /// Join this network first.
+    pub hotspot: Option<WifiHotspot>,
+    /// The host's session listener, for connecting after pairing.
+    pub session_port: Option<u16>,
 }
 
 /// Parse a scanned QR payload without starting a handshake.
@@ -223,6 +275,12 @@ pub fn parse_invite(uri: String) -> R<InviteInfo> {
         host_name: inv.name.clone(),
         addrs: inv.addrs.clone(),
         port: inv.port,
+        hotspot: inv.hotspot.as_ref().map(|h| WifiHotspot {
+            ssid: h.ssid.clone(),
+            passphrase: h.passphrase.to_string(),
+            security: h.security.into(),
+        }),
+        session_port: inv.session_port,
     })
 }
 
@@ -237,9 +295,26 @@ pub struct PairingHost {
 #[uniffi::export]
 impl PairingHost {
     /// Start hosting on `addrs`:`port` (the listener Kotlin already opened).
-    #[uniffi::constructor]
-    pub fn new(identity: Identity, addrs: Vec<String>, port: u16, hello: PeerHello) -> R<Arc<Self>> {
-        let (host, invite) = pairing::PairingHost::new(&identity.into_keypair()?, addrs, port, &(&hello).into())?;
+    /// With a `hotspot`, the invite tells the joiner to join it first, and
+    /// `session_port` where to connect once paired.
+    #[uniffi::constructor(default(hotspot = None, session_port = None))]
+    pub fn new(
+        identity: Identity,
+        addrs: Vec<String>,
+        port: u16,
+        hello: PeerHello,
+        hotspot: Option<WifiHotspot>,
+        session_port: Option<u16>,
+    ) -> R<Arc<Self>> {
+        let (host, mut invite) = pairing::PairingHost::new(&identity.into_keypair()?, addrs, port, &(&hello).into())?;
+        invite.hotspot = hotspot.map(|h| pairing::Hotspot {
+            ssid: h.ssid,
+            passphrase: Zeroizing::new(h.passphrase),
+            security: h.security.into(),
+        });
+        invite.session_port = session_port;
+        // Check here what the joiner would check, so a bad hotspot fails now.
+        PairingInvite::from_uri(&invite.to_uri())?;
         Ok(Arc::new(Self {
             host: Mutex::new(Some(host)),
             session: Mutex::new(None),
@@ -735,8 +810,35 @@ mod tests {
             private_key: ann.private_key.clone(),
         };
 
-        let host = PairingHost::new(ann, vec!["10.0.0.2".into()], 4000, hello("Ann")).unwrap();
-        assert_eq!(parse_invite(host.invite_uri()).unwrap().host_name, "Ann");
+        let hotspot = WifiHotspot {
+            ssid: "AndroidShare_7".into(),
+            passphrase: "x7k2m9p4q8w3e5r".into(),
+            security: WifiSecurity::Wpa2,
+        };
+        let host = PairingHost::new(
+            ann,
+            vec!["10.0.0.2".into()],
+            4000,
+            hello("Ann"),
+            Some(hotspot.clone()),
+            Some(47470),
+        )
+        .unwrap();
+        let info = parse_invite(host.invite_uri()).unwrap();
+        assert_eq!(info.host_name, "Ann");
+        let got = info.hotspot.expect("hotspot");
+        assert_eq!(
+            (got.ssid, got.passphrase, got.security),
+            (hotspot.ssid, hotspot.passphrase, hotspot.security)
+        );
+        assert_eq!(info.session_port, Some(47470));
+        let bad = WifiHotspot {
+            ssid: String::new(),
+            passphrase: "secret12".into(),
+            security: WifiSecurity::Wpa2,
+        };
+        let none = generate_identity().unwrap();
+        assert!(PairingHost::new(none, vec!["10.0.0.2".into()], 4000, hello("Ann"), Some(bad), None).is_err());
         let joiner = PairingJoiner::new(bob, host.invite_uri(), hello("Bob")).unwrap();
         let m2 = host.read_first(joiner.first_message()).unwrap();
         let reply = joiner.read_reply(m2).unwrap();

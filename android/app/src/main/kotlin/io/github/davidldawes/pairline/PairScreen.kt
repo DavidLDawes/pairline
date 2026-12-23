@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 package io.github.davidldawes.pairline
 
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -24,6 +26,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -36,6 +39,7 @@ fun PairScreen(
     model: Messenger,
     snackbar: SnackbarHostState,
     onScan: () -> Unit,
+    onHotspot: () -> Unit,
     back: () -> Unit,
     opened: (String) -> Unit,
 ) {
@@ -58,13 +62,14 @@ fun PairScreen(
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            PairingSteps(state.pairing, model, onScan)
+            state.hotspot?.let { HotspotRow(it, model::endHotspot) }
+            PairingSteps(state.pairing, model, onScan, onHotspot)
         }
     }
 }
 
 @Composable
-private fun PairingSteps(pairing: PairingState, model: Messenger, onScan: () -> Unit) {
+private fun PairingSteps(pairing: PairingState, model: Messenger, onScan: () -> Unit, onHotspot: () -> Unit) {
     when (pairing) {
         PairingState.Idle -> {
             val packages = LocalContext.current.packageManager
@@ -75,6 +80,12 @@ private fun PairingSteps(pairing: PairingState, model: Messenger, onScan: () -> 
                 if (hasCamera) Button(onClick = onScan) { Text("Scan code") }
             }
             if (!hasCamera) Text("This phone has no camera, so it can only show a code.")
+            Text(
+                "No Wi-Fi here, or guest or office Wi-Fi that keeps phones apart? One phone can start a hotspot " +
+                    "and show its code. Phones that are already paired do the same to connect again.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            OutlinedButton(onClick = onHotspot) { Text("Use my hotspot") }
         }
         is PairingState.Scanning -> {
             Text(pairing.hint ?: "Point the camera at the code on the other phone.")
@@ -85,12 +96,26 @@ private fun PairingSteps(pairing: PairingState, model: Messenger, onScan: () -> 
             )
             CancelButton(model)
         }
-        PairingState.Busy -> {
-            Text("Connecting…")
+        is PairingState.Busy -> {
+            Text(pairing.doing)
+            CancelButton(model)
+        }
+        is PairingState.JoinWifi -> {
+            val context = LocalContext.current
+            Text("Join this Wi-Fi network in Settings, stay on it even if Android says it has no internet, then come back. The code works for 2 minutes.")
+            Text("Network: ${pairing.ssid}", style = MaterialTheme.typography.titleMedium)
+            if (pairing.passphrase.isNotEmpty()) {
+                Text("Password: ${pairing.passphrase}", style = MaterialTheme.typography.titleMedium)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }) { Text("Wi-Fi settings") }
+                Button(onClick = model::joinedByHand) { Text("I've joined") }
+            }
             CancelButton(model)
         }
         is PairingState.Inviting -> {
             Text("Scan this with the other phone within 2 minutes. Don't let anyone else photograph it.")
+            if (pairing.hotspot) Text("It also lets the other phone join this phone's hotspot, which has no internet.")
             QrImage(pairing.uri, "Pairing code", Modifier.fillMaxWidth())
             CancelButton(model)
         }
@@ -108,6 +133,21 @@ private fun PairingSteps(pairing: PairingState, model: Messenger, onScan: () -> 
             CancelButton(model)
         }
     }
+}
+
+/** Says that a hotspot is in use, and ends it. */
+@Composable
+fun HotspotRow(hotspot: HotspotState, stop: () -> Unit) = Row(
+    Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+) {
+    val text = when (hotspot) {
+        HotspotState.Hosting -> "This phone's hotspot is on."
+        is HotspotState.Joined -> "On the hotspot of ${hotspot.host}."
+    }
+    Text(text, Modifier.weight(1f))
+    OutlinedButton(onClick = stop) { Text(if (hotspot is HotspotState.Joined) "Leave" else "Stop") }
 }
 
 @Composable
