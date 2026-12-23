@@ -12,7 +12,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 
 /** Accepts sessions from paired peers. */
-class SessionListener(private val device: LocalDevice, private val peers: PeerStore) {
+class SessionListener(
+    private val device: LocalDevice,
+    private val peers: PeerStore,
+    private val filter: SocketFilter = SocketFilter.ANY,
+) {
     /**
      * Accept until cancelled or [server] fails; closes [server] either way.
      * [onConnected] takes ownership of each connection and must not block.
@@ -25,7 +29,7 @@ class SessionListener(private val device: LocalDevice, private val peers: PeerSt
             val slots = Semaphore(MAX_HANDSHAKES)
             while (true) {
                 slots.acquire()
-                val connection = server.acceptFramed()
+                val connection = server.acceptFramed(filter)
                 launch {
                     try {
                         onConnected(PeerConnection.accept(connection, device, peers))
@@ -46,8 +50,19 @@ class SessionListener(private val device: LocalDevice, private val peers: PeerSt
     }
 }
 
-internal suspend fun ServerSocket.acceptFramed(): FramedConnection {
-    val socket = blockingIo(this) { accept() }
+/**
+ * The next connection that [filter] allows. A listener is open on every
+ * network the phone has, so others are closed unread.
+ */
+internal suspend fun ServerSocket.acceptFramed(filter: SocketFilter = SocketFilter.ANY): FramedConnection {
+    val socket = blockingIo(this) {
+        var next = accept()
+        while (!filter.allows(next.localAddress)) {
+            next.close()
+            next = accept()
+        }
+        next
+    }
     socket.tcpNoDelay = true
     return FramedConnection(socket)
 }

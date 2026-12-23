@@ -201,10 +201,17 @@ lower-ID phone opened.
 Each transport message decrypts to exactly one protobuf `Envelope`
 (`proto/envelope.proto`), at most 65,519 bytes encoded.
 
+**Limits:** `Text.message_id` and every entry of `Ack.message_ids` are exactly
+16 bytes (a UUIDv7), and one `Ack` holds at most 64 of them. A receiver treats
+anything else as malformed and closes the session. "Closing on purpose" and
+"Files" give the other limits.
+
 **Keep-alive:** each side sends a `Ping` every 30 seconds and answers each
 `Ping` with a `Pong` carrying the same nonce. After three pings in a row with
-nothing received, it closes the connection. A phone that is killed or loses its
-network may never close its end.
+nothing received, it closes the connection, even while its own sending is
+blocked. It also closes when one message can't be sent for that long, because
+the other side has stopped reading. A phone that is killed or loses its network
+may never close its end.
 
 **Rekeying:** after 2^20 messages or 2^30 plaintext bytes in one direction,
 the sender sends `Envelope { rekey: {} }` and then rotates its outgoing key

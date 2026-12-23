@@ -341,6 +341,75 @@ class LoopbackTest {
     }
 
     @Test
+    fun silentPeerIsDroppedWhileSendingIsBlocked() = test {
+        connected { annSide, _ ->
+            // As when a phone drops off the network in the middle of a file.
+            val sender = launch { runCatching { while (true) annSide.sendText(newMessageId(0), "x".repeat(60 * 1024), 0) } }
+            val error = runCatching { withTimeout(10_000) { annSide.run(keepAliveMs = 200) {} } }.exceptionOrNull()
+            assertEquals("the other phone went silent", error?.message)
+            // Closing also frees whoever was sending.
+            withTimeout(5_000) { sender.join() }
+        }
+    }
+
+    @Test
+    fun peerThatNeverReadsIsDropped() = test {
+        connected { annSide, bobSide ->
+            // Bob keeps talking, so he isn't silent, but reads nothing.
+            val talker = launch {
+                runCatching {
+                    while (true) {
+                        bobSide.send { it.sealPong(0u) }
+                        delay(50)
+                    }
+                }
+            }
+            val sender = launch { runCatching { while (true) annSide.sendText(newMessageId(0), "x".repeat(60 * 1024), 0) } }
+            val error = runCatching { withTimeout(10_000) { annSide.run(keepAliveMs = 200) {} } }.exceptionOrNull()
+            assertEquals("the other phone stopped reading", error?.message)
+            withTimeout(5_000) { sender.join() }
+            talker.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun badAnswerAtOneAddressDoesNotStopTheNext() = test {
+        pair(accept = true)
+        val server = server()
+        val listening = launch { SessionListener(ann.device, ann).run(server) { it.close() } }
+        val impostor = server()
+        val answering = launch {
+            val connection = impostor.acceptFramed()
+            connection.receive()
+            connection.send(ByteArray(2000))
+        }
+        PeerConnection.open(
+            listOf(impostor.endpoint(), server.endpoint()), bob.device, ann.publicKey, bob.pairSecret(ann.publicKey)!!,
+        ).close()
+        answering.join() // It was tried first.
+        impostor.close()
+        listening.cancelAndJoin()
+    }
+
+    @Test
+    fun connectionsFromOtherNetworksAreClosedUnread() = test {
+        pair(accept = true)
+        // Every 127.x address is this computer, so two stand for two networks.
+        val server = ServerSocket(0, 50, InetAddress.getByName("0.0.0.0"))
+        val wifi = InetAddress.getByName("127.0.0.1")
+        val accepted = Channel<PeerConnection>(Channel.UNLIMITED)
+        val listening = launch {
+            SessionListener(ann.device, ann, { it == wifi }).run(server) { accepted.trySend(it) }
+        }
+        val refused = runCatching { connectBobToAnn(Endpoint("127.0.0.2", server.localPort)) }.exceptionOrNull()
+        assertTrue("got $refused", refused is IOException)
+        assertNull(accepted.tryReceive().getOrNull())
+        connectBobToAnn(Endpoint("127.0.0.1", server.localPort)).close()
+        accepted.receive().close()
+        listening.cancelAndJoin()
+    }
+
+    @Test
     fun idleConnectionStaysUp() = test {
         connected { annSide, bobSide ->
             val annEvents = Channel<PeerEvent>(Channel.UNLIMITED)

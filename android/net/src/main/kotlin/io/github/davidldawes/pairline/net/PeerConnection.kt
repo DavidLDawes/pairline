@@ -12,6 +12,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -25,7 +26,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** How long either side may take over a whole handshake. */
 internal const val HANDSHAKE_TIMEOUT_MS = 10_000L
 
-/** Ping this often, and give up after this many pings with nothing heard. */
+/** Ping this often, and give up after this many pings with nothing heard, or one message stuck as long. */
 private const val KEEP_ALIVE_MS = 30_000L
 private const val KEEP_ALIVE_MISSES = 3
 
@@ -70,8 +71,9 @@ class PeerConnection private constructor(
     // Noise numbers its messages, so sealing and writing must happen together.
     private val sending = Mutex()
 
-    // Pings sent since the peer was last heard from.
-    private val unanswered = AtomicInteger()
+    // Keep-alive intervals since the peer was last heard from, and messages written.
+    private val quiet = AtomicInteger()
+    private val sent = AtomicLong()
 
     // Held by run, so that sayAndClose reads only when nothing else does;
     // ended completes when run does.
@@ -88,12 +90,13 @@ class PeerConnection private constructor(
         reading.withLock {
             try {
                 coroutineScope {
-                    launch { keepAlive(keepAliveMs) }
+                    launch { ping(keepAliveMs) }
+                    launch { watch(keepAliveMs) }
                     first?.let { handle(it, onEvent) }
                     first = null
                     while (true) {
                         val message = openMessage(session, connection.receive())
-                        unanswered.set(0)
+                        quiet.set(0)
                         handle(message, onEvent)
                     }
                     @Suppress("UNREACHABLE_CODE")
@@ -104,15 +107,30 @@ class PeerConnection private constructor(
             }
         }
 
-    /**
-     * A phone that dies or leaves the network may never close its connection,
-     * so silence is the only sign. Failing here ends [run].
-     */
-    private suspend fun keepAlive(intervalMs: Long) {
+    private suspend fun ping(intervalMs: Long) {
         while (true) {
             delay(intervalMs)
-            if (unanswered.getAndIncrement() >= KEEP_ALIVE_MISSES) throw IOException("the other phone went silent")
             send { it.sealPing(0u) }
+        }
+    }
+
+    /**
+     * A phone that dies or leaves the network may never close its connection,
+     * so silence is the only sign. Failing here ends [run], which closes the
+     * socket. This never sends: once the buffers are full a send blocks until
+     * then, and a ping behind it would too.
+     */
+    private suspend fun watch(intervalMs: Long) {
+        var lastSent = -1L
+        var stuck = 0
+        while (true) {
+            delay(intervalMs)
+            if (quiet.getAndIncrement() >= KEEP_ALIVE_MISSES) throw IOException("the other phone went silent")
+            // It may also talk but never read, which blocks sending for good.
+            val now = sent.get()
+            stuck = if (sending.isLocked && now == lastSent) stuck + 1 else 0
+            lastSent = now
+            if (stuck > KEEP_ALIVE_MISSES) throw IOException("the other phone stopped reading")
         }
     }
 
@@ -153,6 +171,7 @@ class PeerConnection private constructor(
     private suspend fun sendLocked(seal: (SecureSession) -> ByteArray) {
         if (session.shouldRekey()) connection.send(session.sealRekey())
         connection.send(withContext(Dispatchers.Default) { seal(session) })
+        sent.incrementAndGet()
     }
 
     override fun close() = connection.close()
@@ -209,8 +228,9 @@ class PeerConnection private constructor(
         const val MAX_TEXT_BYTES = 60 * 1024
 
         /**
-         * Connect to a paired peer, trying [endpoints] in order. Throws the
-         * last failure if none works.
+         * Connect to a paired peer, trying [endpoints] in order. Whatever
+         * goes wrong at one, the next is still tried: anyone on the network
+         * could be answering there. Throws the last failure if none works.
          */
         suspend fun open(
             endpoints: List<Endpoint>,
@@ -225,6 +245,8 @@ class PeerConnection private constructor(
                 try {
                     return open(endpoint, device, peerStatic, pairSecret, binder)
                 } catch (e: IOException) {
+                    failure = e
+                } catch (e: CoreException) {
                     failure = e
                 }
             }

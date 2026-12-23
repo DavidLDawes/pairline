@@ -652,7 +652,7 @@ impl SecureSession {
     }
 
     pub fn seal_text(&self, message_id: Vec<u8>, body: String, sent_at_ms: i64) -> R<Vec<u8>> {
-        self.seal(Body::Text(proto::Text {
+        self.seal_checked(Body::Text(proto::Text {
             message_id,
             body,
             sent_at_ms,
@@ -660,7 +660,7 @@ impl SecureSession {
     }
 
     pub fn seal_ack(&self, message_ids: Vec<Vec<u8>>) -> R<Vec<u8>> {
-        self.seal(Body::Ack(proto::Ack { message_ids }))
+        self.seal_checked(Body::Ack(proto::Ack { message_ids }))
     }
 
     pub fn seal_ping(&self, nonce: u64) -> R<Vec<u8>> {
@@ -679,9 +679,7 @@ impl SecureSession {
     /// Send this, then close. `reason` is at most 255 bytes
     /// (`p2p_core::session::MAX_CLOSE_REASON_BYTES`).
     pub fn seal_close(&self, reason: String) -> R<Vec<u8>> {
-        let body = Body::Close(proto::Close { reason });
-        session::check(&body)?;
-        self.seal(body)
+        self.seal_checked(Body::Close(proto::Close { reason }))
     }
 
     /// This phone has deleted the pairing. Send this, then close.
@@ -698,7 +696,7 @@ impl SecureSession {
         blake3_hash: Vec<u8>,
         sent_at_ms: i64,
     ) -> R<Vec<u8>> {
-        self.seal_file(Body::FileOffer(proto::FileOffer {
+        self.seal_checked(Body::FileOffer(proto::FileOffer {
             offer_id,
             name,
             size,
@@ -709,23 +707,23 @@ impl SecureSession {
     }
 
     pub fn seal_file_accept(&self, offer_id: Vec<u8>, resume_offset: u64) -> R<Vec<u8>> {
-        self.seal_file(Body::FileAccept(proto::FileAccept {
+        self.seal_checked(Body::FileAccept(proto::FileAccept {
             offer_id,
             resume_offset,
         }))
     }
 
     pub fn seal_file_reject(&self, offer_id: Vec<u8>, reason: String) -> R<Vec<u8>> {
-        self.seal_file(Body::FileReject(proto::FileReject { offer_id, reason }))
+        self.seal_checked(Body::FileReject(proto::FileReject { offer_id, reason }))
     }
 
     /// `data` is at most 60 KiB (`p2p_core::files::MAX_CHUNK`).
     pub fn seal_file_chunk(&self, offer_id: Vec<u8>, offset: u64, data: Vec<u8>) -> R<Vec<u8>> {
-        self.seal_file(Body::FileChunk(proto::FileChunk { offer_id, offset, data }))
+        self.seal_checked(Body::FileChunk(proto::FileChunk { offer_id, offset, data }))
     }
 
     pub fn seal_file_done(&self, offer_id: Vec<u8>) -> R<Vec<u8>> {
-        self.seal_file(Body::FileDone(proto::FileDone { offer_id }))
+        self.seal_checked(Body::FileDone(proto::FileDone { offer_id }))
     }
 
     pub fn should_rekey(&self) -> bool {
@@ -745,8 +743,8 @@ impl SecureSession {
 
 impl SecureSession {
     /// Never send what the other phone would refuse.
-    fn seal_file(&self, body: Body) -> R<Vec<u8>> {
-        files::check(&body)?;
+    fn seal_checked(&self, body: Body) -> R<Vec<u8>> {
+        session::check(&body)?;
         self.seal(body)
     }
 }

@@ -54,7 +54,7 @@ enum class PairingStep(val doing: String) {
  *
  * With a [hotspot], the invite has the joiner join it first; [addresses] are
  * then this phone's on it, and [sessionPort] is where the joiner can connect
- * once paired.
+ * once paired. Only connections that [filter] allows are answered.
  */
 suspend fun hostPairing(
     server: ServerSocket,
@@ -67,6 +67,7 @@ suspend fun hostPairing(
     step: (PairingStep) -> Unit = {},
     hotspot: WifiHotspot? = null,
     sessionPort: Int? = null,
+    filter: SocketFilter = SocketFilter.ANY,
 ): Boolean = server.use {
     val host = device.withIdentity {
         PairingHost(it, addresses, server.localPort.toUShort(), device.hello, hotspot, sessionPort?.toUShort())
@@ -74,7 +75,7 @@ suspend fun hostPairing(
     host.use {
         step(PairingStep.WAITING)
         onInvite(host.inviteUri())
-        val (connection, candidate) = withTimeoutOrNull(INVITE_TTL_MS) { awaitJoiner(server, host, step) }
+        val (connection, candidate) = withTimeoutOrNull(INVITE_TTL_MS) { awaitJoiner(server, host, filter, step) }
             ?: throw IOException("the invite expired")
         connection.use { answer(connection, host, candidate, decide, save, forget, step) }
     }
@@ -134,10 +135,11 @@ private suspend fun answer(
 private suspend fun awaitJoiner(
     server: ServerSocket,
     host: PairingHost,
+    filter: SocketFilter,
     step: (PairingStep) -> Unit,
 ): Pair<FramedConnection, PairingCandidate> {
     while (true) {
-        val connection = server.acceptFramed()
+        val connection = server.acceptFramed(filter)
         // Nothing has touched the invite until a first message arrives, so a
         // connection that sends none doesn't use it up.
         val first = try {
