@@ -127,6 +127,14 @@ private fun PairingSteps(pairing: PairingState, model: Messenger, onScan: () -> 
                 OutlinedButton(onClick = { model.decide(false) }) { Text("Decline") }
             }
         }
+        is PairingState.Comparing -> {
+            Text("Does ${pairing.name} show this code too?")
+            CheckCode(pairing.code)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { model.decide(true) }) { Text("Yes, the same") }
+                OutlinedButton(onClick = { model.decide(false) }) { Text("No") }
+            }
+        }
         is PairingState.Waiting -> {
             Text("Waiting for ${pairing.name} to accept")
             CheckCode(pairing.code)
@@ -153,7 +161,7 @@ fun HotspotRow(hotspot: HotspotState, stop: () -> Unit) = Row(
 @Composable
 private fun CheckCode(code: String) {
     Text(code, style = MaterialTheme.typography.headlineMedium)
-    Text("Check that both phones show this code.")
+    Text("Look at both phones. If the codes differ, someone may be between them: don't pair.")
 }
 
 @Composable

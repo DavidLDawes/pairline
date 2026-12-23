@@ -90,7 +90,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        model.onScreen(false)
+        if (!isChangingConfigurations) model.onScreen(false)
         // Listen only in the foreground. Rotation restarts it straight away.
         model.stopListening()
     }

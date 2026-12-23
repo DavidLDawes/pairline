@@ -39,7 +39,7 @@ pub(crate) enum Purpose {
 impl Purpose {
     fn label(self) -> &'static [u8] {
         match self {
-            Purpose::Pairing => b"pairline-pair-v3 psk",
+            Purpose::Pairing => b"pairline-pair-v4 psk",
             Purpose::Session => b"pairline-session-v2 psk",
         }
     }
@@ -162,7 +162,7 @@ mod tests {
         );
         assert_eq!(
             keys::hex(&*pairing),
-            "d92aaebebf71d96fb1a401ba919eb3922cc4048c35d1442ead79ebc74b6c3074"
+            "4b4c24ea2193b955895b3e1c2cc0df6b6741a0d1554a4a343d1b24e21bc69112"
         );
         assert_eq!(*kem.finish(Purpose::Session, &BASE, &ct).unwrap(), *session);
     }

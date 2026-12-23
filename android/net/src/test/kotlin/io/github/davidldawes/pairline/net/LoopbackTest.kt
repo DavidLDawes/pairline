@@ -21,6 +21,7 @@ import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -95,6 +96,8 @@ class LoopbackTest {
         val joined = joinPairing(invite.await(), bob.device, {
             assertEquals("Ann", it.hello.displayName)
             joinCode.complete(it.checkCode)
+            assertEquals(6, it.checkCode.length)
+            true
         }, save = bob::save)
         return hosting.await() to joined
     }
@@ -155,17 +158,17 @@ class LoopbackTest {
     ): Throwable? {
         val invite = CompletableDeferred<String>()
         val joining = CompletableDeferred<Job>()
+        // Bob has the code. Hanging him up sooner would test something else.
+        val asked = CompletableDeferred<Unit>()
         val hosting = async {
             runCatching {
                 hostPairing(
                     server(), listOf("127.0.0.1"), ann.device, { invite.complete(it) },
-                    { decide(joining.await()) }, { save(joining.await(), it) }, ann::forget,
+                    { asked.await(); decide(joining.await()) }, { save(joining.await(), it) }, ann::forget,
                 )
             }
         }
-        val asked = CompletableDeferred<Unit>()
         joining.complete(launch { joinPairing(invite.await(), bob.device, { asked.complete(Unit) }, save = bob::save) })
-        asked.await()
         return hosting.await().exceptionOrNull()
     }
 
@@ -178,6 +181,91 @@ class LoopbackTest {
             })
         }
         assertTrue(failure is PairingAbandoned)
+        assertFalse(ann.isPaired)
+        assertFalse(bob.isPaired)
+    }
+
+    /** Ann answers [accept] and Bob [confirm]; returns how each side ended. */
+    private suspend fun CoroutineScope.answers(
+        accept: suspend () -> Boolean,
+        confirm: suspend () -> Boolean,
+        clock: () -> Long = { 0 },
+    ): Pair<Result<Boolean>, Result<Boolean>> {
+        val invite = CompletableDeferred<String>()
+        val hosting = async {
+            runCatching {
+                hostPairing(
+                    server(), listOf("127.0.0.1"), ann.device, { invite.complete(it) }, { accept() }, ann::save, ann::forget,
+                    clock = clock,
+                )
+            }
+        }
+        val joined = runCatching { joinPairing(invite.await(), bob.device, { confirm() }, save = bob::save) }
+        return hosting.await() to joined
+    }
+
+    @Test
+    fun joinerSayingTheCodesDifferStopsBothSides() = test {
+        // Ann may have accepted already, or be looking still.
+        for (accept in listOf<suspend () -> Boolean>({ true }, { awaitCancellation() })) {
+            val (host, joiner) = answers(accept, confirm = { delay(200); false })
+            assertTrue("$host", host.exceptionOrNull() is CodesDiffer)
+            assertTrue("$joiner", joiner.exceptionOrNull() is CodesDiffer)
+            assertFalse(ann.isPaired)
+            assertFalse(bob.isPaired)
+        }
+    }
+
+    @Test
+    fun hostWaitsForTheJoinerToConfirm() = test {
+        var savedEarly = true
+        val (host, joiner) = answers(accept = { true }, confirm = {
+            delay(300)
+            savedEarly = ann.isPaired
+            true
+        })
+        assertEquals(true to true, host.getOrThrow() to joiner.getOrThrow())
+        assertFalse(savedEarly)
+        assertTrue(ann.isPaired && bob.isPaired)
+    }
+
+    @Test
+    fun hostDecliningEndsTheJoinersQuestion() = test {
+        val (host, joiner) = answers(accept = { false }, confirm = { awaitCancellation() })
+        assertEquals(false to false, host.getOrThrow() to joiner.getOrThrow())
+        assertFalse(bob.isPaired)
+    }
+
+    @Test
+    fun inviteExpiresWhileThePhoneSleeps() = test {
+        // Asleep for two minutes, which the coroutine timeouts don't notice.
+        var calls = 0
+        val (host, joiner) = answers({ true }, { true }, clock = { if (calls++ == 0) 0 else 120_001 })
+        assertEquals("the invite expired", host.exceptionOrNull()?.message)
+        assertTrue(joiner.isFailure)
+        assertFalse(ann.isPaired)
+    }
+
+    @Test
+    fun cancellingTheHostWhileItSavesLeavesNeitherPaired() = test {
+        val invite = CompletableDeferred<String>()
+        var saved = false
+        var failure: Throwable? = null
+        lateinit var hosting: Job
+        hosting = launch {
+            failure = runCatching {
+                hostPairing(server(), listOf("127.0.0.1"), ann.device, { invite.complete(it) }, { true }, {
+                    ann.save(it)
+                    saved = true
+                    hosting.cancel()
+                    delay(200)
+                }, ann::forget)
+            }.exceptionOrNull()
+        }
+        val joined = runCatching { joinPairing(invite.await(), bob.device, { true }, save = bob::save) }
+        hosting.join()
+        assertTrue(saved && joined.isFailure)
+        assertTrue("$failure", failure is CancellationException)
         assertFalse(ann.isPaired)
         assertFalse(bob.isPaired)
     }
@@ -211,7 +299,7 @@ class LoopbackTest {
         val info = parseInvite(invite.await())
         assertEquals(hotspot, info.hotspot)
         assertEquals(47470, info.sessionPort?.toInt())
-        assertTrue(joinPairing(invite.await(), bob.device, {}, save = bob::save))
+        assertTrue(joinPairing(invite.await(), bob.device, { true }, save = bob::save))
         assertTrue(hosting.await())
     }
 
@@ -222,7 +310,7 @@ class LoopbackTest {
         val uri = invite.await()
         hosting.cancelAndJoin()
         try {
-            joinPairing(uri, bob.device, {}, save = bob::save)
+            joinPairing(uri, bob.device, { true }, save = bob::save)
             fail("joined a host that was gone")
         } catch (_: HostUnreachable) {
         }
@@ -237,7 +325,7 @@ class LoopbackTest {
         }
         invite.await()
         withContextIo { Socket("127.0.0.1", server.localPort).close() }
-        assertTrue(joinPairing(invite.await(), bob.device, {}, save = bob::save))
+        assertTrue(joinPairing(invite.await(), bob.device, { true }, save = bob::save))
         assertTrue(hosting.await())
     }
 

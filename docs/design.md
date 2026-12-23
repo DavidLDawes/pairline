@@ -36,7 +36,7 @@ The app gives two paired phones an authenticated, end-to-end encrypted channel f
 | --- | --- | --- |
 | Passive LAN observer | Sniff all Wi-Fi traffic | Noise transport encryption (ChaCha20-Poly1305) |
 | Active LAN attacker | Spoof mDNS, ARP-poison, intercept TCP | Static keys pinned at pairing; handshake fails on any key mismatch |
-| Bystander during pairing | Photograph the QR code, race to connect | One-time secret, 2-minute TTL, single use, and an Accept prompt on the host that shows the joining device's name |
+| Bystander during pairing | Photograph the QR code, race to connect | One-time secret, 2-minute TTL, single use, and a prompt on both phones with a check code; the host's also shows the joining device's name |
 | Network tracker | Log mDNS adverts over time | Random service names; peer tag in TXT rotates every 10 minutes |
 | Thief with locked phone | Copy app storage | SQLCipher database; keys wrapped by a hardware-backed Keystore key |
 | Recorded traffic, later key theft | Decrypt old sessions | Fresh ephemeral keys per session give forward secrecy |
@@ -54,7 +54,7 @@ Each decision below lists the options considered, with the chosen one first.
 | Secure channel | **Noise Framework**; TLS 1.3 with pinned self-signed certs; hand-rolled ECDH + AEAD | Noise. Built for pinned raw public keys, small, and has formal analyses of its patterns. TLS works but certificate plumbing adds bulk for no gain. Hand-rolled schemes are where bugs live. |
 | Noise library | **`snow` (Rust)**; Signal's `noise-java` fork; newer Kotlin ports | `snow`: active, rev-34 complete except the fallback modifier, widely used. It was audited once, before 0.10 ([Trail of Bits, 2024](https://github.com/trailofbits/publications/blob/bf5f47b1b4a53560e36b81655142329751230883/reviews/2024-03-agilebits-snow-securityreview.pdf)), so wrap it with test vectors and fuzzing. |
 | Cipher suite | **25519 / ChaChaPoly / BLAKE2s**; P-256 / AES-GCM | 25519 + ChaChaPoly: constant-time and fast on phones without AES instructions. |
-| Pairing | **QR code + one-time secret**; 6-digit code via PAKE; SAS comparison after plain `XX`; Bluetooth; NFC | QR only. The 6-digit code was dropped on 2026-12-20: SPAKE2 relies on the same maths as X25519, so if that is broken, one recording reveals the pair secret. A plain SAS check is weak: a man-in-the-middle can grind ephemeral keys until two 6-digit codes collide (about 2^20 tries) unless the protocol adds a commitment round. A PAKE gives the attacker one guess per attempt. |
+| Pairing | **QR code + one-time secret**; 6-digit code via PAKE; SAS comparison after plain `XX`; Bluetooth; NFC | QR only. The 6-digit code was dropped on 2026-12-20: SPAKE2 relies on the same maths as X25519, so if that is broken, one recording reveals the pair secret. A plain SAS check is weak: a man-in-the-middle can grind ephemeral keys until two 6-digit codes collide (about 2^20 tries) unless the protocol adds a commitment round, so the check code shown after a QR pairing has one. A PAKE gives the attacker one guess per attempt. |
 | Transport | **TCP on the LAN**; UDP + custom reliability; WebRTC; Wi-Fi Direct; Wi-Fi Aware | TCP: reliable, ordered, simple. WebRTC drags in signalling and ICE for no benefit on one LAN. Wi-Fi Direct and Aware are flaky across vendors; keep them as later fallbacks. |
 | Discovery | **NsdManager (DNS-SD/mDNS)**; UDP broadcast; addresses from the QR only | NSD for reconnects. The QR carries IP and port, so pairing doesn't depend on discovery. |
 | Serialization | **Protobuf (`prost` in the core)**; CBOR; JSON | Protobuf: compact, schema'd, evolvable fields. |
@@ -89,10 +89,12 @@ Each install generates one long-term X25519 static key pair on first launch. Dev
 1. A taps **Add device**. It opens a TCP listener on a random port and generates a 32-byte one-time secret `K` (valid 2 minutes, single use).
 2. A shows a QR code: `pairline://pair?v=1&a=<IPv4,IPv6>&p=<port>&s=<A static pub>&k=<K>&n=<A display name>`, binary fields and the name base64url. That fits a QR code with ECC level M.
 3. B scans it and connects to the address and port.
-4. B is the Noise initiator with `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `"pairline-pair-v3"`, A's static key from the QR, and `K` mixed with an ML-KEM-1024 secret as the PSK. `XK` proves A holds the key in the QR. The PSK proves B saw the QR. B's static key travels encrypted.
+4. B is the Noise initiator with `Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `"pairline-pair-v4"`, A's static key from the QR, and `K` mixed with an ML-KEM-1024 secret as the PSK. `XK` proves A holds the key in the QR. The PSK proves B saw the QR. B's static key travels encrypted.
 5. Handshake payloads carry a protobuf `Hello`: display name, device model, protocol versions, capabilities.
-6. A shows **"Pair with Bob's Pixel 9?"** with Accept and Decline, plus a 6-digit check code from the handshake hash, which B shows too. This is the backstop against a bystander who photographed the QR. A can then accept.
-7. A sends one encrypted accept-or-decline message. An acceptance carries `pair_secret`: 32 random bytes A generates when its user taps Accept. B stores the peer only if A accepted, because a wrong secret fails only at A. Both then store peer key + pair secret + name, and close. `K` is erased whether or not the pairing worked. (Version 1 derived `pair_secret` from the handshake hash, which Noise doesn't promise is secret.)
+6. A shows **"Pair with Bob's Pixel 9?"** with Accept and Decline, plus a 6-digit check code. B shows the same code and asks its user whether A shows it too. This is the backstop against a bystander who photographed the QR, and against a swapped QR code that puts someone in the middle. The code depends on a random nonce from each side, and A commits to its own first, so nobody can search for a matching code. Both users have to agree.
+7. Once B's user has confirmed, A sends one encrypted accept-or-decline message. (A declines without waiting.) An acceptance carries `pair_secret`: 32 random bytes A generates when its user taps Accept. B stores the peer only if A accepted, because a wrong secret fails only at A. Both then store peer key + pair secret + name, and close. `K` is erased whether or not the pairing worked. (Version 1 derived `pair_secret` from the handshake hash, which Noise doesn't promise is secret.)
+
+**The code only works while it is on screen.** Leaving the pairing screen, or locking the phone, stops the host. The 2 minutes also count time asleep, which coroutine timeouts and `Instant` don't.
 
 **No code fallback.** A phone that can't scan can't pair. A replacement would need a full-length secret, not a short code; see [post-quantum.md](post-quantum.md).
 
@@ -185,7 +187,7 @@ NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off conne
   - Many phones leave their own Wi-Fi while they run or join a hotspot, which drops sessions there until it ends. A moto g (2026) does as host, keeping mobile data, and is back on its Wi-Fi about 20 s after Stop.
   - Discovery over the hotspot worked between emulators but not between a moto g and a PC, for reasons not yet known. Pairing over it doesn't need discovery.
 - **Several networks:** outgoing connections (sessions and pairing) are bound to a Wi-Fi or Ethernet `Network` (`Network.bindSocket`, in `LocalNetworks`), preferring the one with a route to the address, so traffic never leaks to mobile data; with neither, connecting fails with "this phone isn't on Wi-Fi". The listeners are open on every interface, so incoming connections are closed unread unless they arrive on Wi-Fi, Ethernet or this phone's hotspot (or from the phone itself, for `adb forward`). Still to do: detect VPNs that capture LAN traffic and tell the user.
-- **Addresses change:** the QR lists all current addresses (IPv4 and IPv6 non-link-local); reconnects always rediscover via NSD, never reuse stored IPs.
+- **Addresses change:** the QR lists up to 8 current private addresses (IPv4 and unique-local IPv6). Public ones are left out, and a phone refuses an invite that has any, so a stranger's code can't make it call out to the internet; a network with only public addresses needs the hotspot; reconnects always rediscover via NSD, never reuse stored IPs.
 - **NSD reliability** varies by vendor. Add a manual retry, and fall back to scanning a fresh QR, which carries the address.
 
 **Older Android versions (API 26–36)**

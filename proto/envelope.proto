@@ -25,6 +25,8 @@ message Envelope {
     Close close = 13;
     PairDecision pair_decision = 14;
     Preferences preferences = 15;
+    PairReveal pair_reveal = 16;
+    PairConfirm pair_confirm = 17;
   }
 }
 
@@ -99,9 +101,20 @@ message Preferences {
   bool refuses_files = 1; // every FileOffer will be rejected
 }
 
-// Sent once by the pairing host, as the first transport message after the
-// pairing handshake, when its user taps Accept or Decline. The joiner stores
-// the new peer only after receiving accepted = true.
+// Sent by the pairing host as soon as the handshake is done: the nonce it
+// committed to in message 2, from which both sides now work out the check code.
+message PairReveal {
+  bytes nonce = 1;        // 32 bytes
+}
+
+// Sent once by the pairing joiner, when its user has compared the check codes.
+message PairConfirm {
+  bool codes_match = 1;
+}
+
+// Sent once by the pairing host. accepted = true needs its user's Accept and
+// the joiner's PairConfirm. The joiner stores the new peer only after its own
+// user confirmed the code and accepted = true arrived.
 message PairDecision {
   bool accepted = 1;
   // Present only when accepted: 32 random bytes from the host, used as the
