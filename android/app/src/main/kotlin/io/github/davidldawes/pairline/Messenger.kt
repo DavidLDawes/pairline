@@ -15,6 +15,7 @@ import io.github.davidldawes.pairline.core.Identity
 import io.github.davidldawes.pairline.core.PeerHello
 import io.github.davidldawes.pairline.core.WifiHotspot
 import io.github.davidldawes.pairline.core.deviceId
+import io.github.davidldawes.pairline.core.isInviteAddress
 import io.github.davidldawes.pairline.core.parseInvite
 import io.github.davidldawes.pairline.data.FileState
 import io.github.davidldawes.pairline.data.IdentityStore
@@ -155,6 +156,9 @@ sealed interface PairingState {
 
     /** Host: the user must accept or decline. */
     data class Deciding(val name: String, val code: String) : PairingState
+
+    /** Joiner: the user must say whether the host shows the same code. */
+    data class Comparing(val name: String, val code: String) : PairingState
 
     /** Joiner: waiting for the host's user. */
     data class Waiting(val name: String, val code: String) : PairingState
@@ -310,13 +314,24 @@ class Messenger private constructor(private val application: Application) {
 
     // ---------- foreground and background ----------
 
-    /** Call from the activity's onStart and onStop. */
+    /**
+     * Call from the activity's onStart and onStop, but not for a stop that
+     * only restarts it, as for rotation.
+     */
     fun onScreen(visible: Boolean) {
         onScreen = visible
         if (visible) {
             openChat?.let(notifications::clear)
             keepRunning()
+        } else if (state.value.pairing is PairingState.Inviting) {
+            hideInvite()
         }
+    }
+
+    /** Nobody should be scanning a code that isn't on screen, so stop answering it. */
+    private fun hideInvite() {
+        cancelPairing()
+        notify("The code stopped working because Pairline left the screen. Show a new one.")
     }
 
     /** A chat is on screen, so its texts need no notification. */
@@ -472,6 +487,9 @@ class Messenger private constructor(private val application: Application) {
     fun host() = pair("hosting") { step ->
         val addresses = state.value.lanAddresses
         if (addresses.isEmpty()) throw IOException("connect to Wi-Fi first, or use this phone's hotspot")
+        if (addresses.none(::isInviteAddress)) {
+            throw IOException("this network gives phones public addresses. Use this phone's hotspot instead")
+        }
         host(addresses, null, step)
     }
 
@@ -491,11 +509,16 @@ class Messenger private constructor(private val application: Application) {
         withServer(port = 0) { server ->
             hostPairing(
                 server, addresses, device,
-                onInvite = { setPairing(PairingState.Inviting(it, hotspot != null)) },
+                onInvite = {
+                    setPairing(PairingState.Inviting(it, hotspot != null))
+                    // Starting a hotspot takes long enough to have left.
+                    if (!onScreen) hideInvite()
+                },
                 decide = { candidate ->
-                    val answer = CompletableDeferred<Boolean>().also { decision = it }
-                    setPairing(PairingState.Deciding(cleanName(candidate.hello.displayName), candidate.checkCode))
-                    answer.await()
+                    val name = cleanName(candidate.hello.displayName)
+                    ask(PairingState.Deciding(name, candidate.checkCode)).also {
+                        if (it) setPairing(PairingState.Busy("Waiting for $name to check the code"))
+                    }
                 },
                 save = ::save,
                 forget = ::forget,
@@ -503,8 +526,17 @@ class Messenger private constructor(private val application: Application) {
                 hotspot = hotspot,
                 sessionPort = if (hotspot != null) state.value.port else null,
                 filter = networks,
+                // Goes on while the phone sleeps, unlike System.nanoTime.
+                clock = SystemClock::elapsedRealtime,
             )
         }
+
+    /** Show [question] and wait for [decide]. */
+    private suspend fun ask(question: PairingState): Boolean {
+        val answer = CompletableDeferred<Boolean>().also { decision = it }
+        setPairing(question)
+        return answer.await()
+    }
 
     private suspend fun startHotspot(): HostedHotspot {
         // Before Android 13 this counts as using location (docs/design.md, "Permissions").
@@ -590,8 +622,11 @@ class Messenger private constructor(private val application: Application) {
         val paired = try {
             joinPairing(
                 invite, device,
-                onCandidate = {
-                    setPairing(PairingState.Waiting(cleanName(it.hello.displayName), it.checkCode))
+                confirm = { candidate ->
+                    val name = cleanName(candidate.hello.displayName)
+                    ask(PairingState.Comparing(name, candidate.checkCode)).also {
+                        if (it) setPairing(PairingState.Waiting(name, candidate.checkCode))
+                    }
                 },
                 binder = binder,
                 step = step,
@@ -644,6 +679,7 @@ class Messenger private constructor(private val application: Application) {
         joinedByHand?.complete(Unit)
     }
 
+    /** The user's answer to [PairingState.Deciding] or [PairingState.Comparing]. */
     fun decide(accept: Boolean) {
         decision?.complete(accept)
     }

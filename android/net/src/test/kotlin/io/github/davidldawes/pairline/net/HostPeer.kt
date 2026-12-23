@@ -70,7 +70,7 @@ class HostPeer {
     private suspend fun pair(device: LocalDevice) {
         val invite = File(dir, "invite.txt").readText().trim()
         val started = System.nanoTime()
-        val paired = joinPairing(invite, device, onCandidate = { note("check code ${it.checkCode} after ${since(started)} ms") }) { peer ->
+        val paired = joinPairing(invite, device, confirm = { note("check code ${it.checkCode} after ${since(started)} ms"); true }) { peer ->
             File(dir, "peer").writeText("${peer.peerStatic.toHex()}\n${peer.pairSecret.toHex()}\n${peer.displayName}\n")
         }
         note(if (paired) "paired" else "declined")

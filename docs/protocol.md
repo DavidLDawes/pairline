@@ -1,6 +1,6 @@
 # Pairline protocol
 
-Pairing is version 3 (`pairline-pair-v3`); sessions are version 2
+Pairing is version 4 (`pairline-pair-v4`); sessions are version 2
 (`pairline-session-v2`).
 
 This is the wire protocol as implemented in `core/crates/p2p-core`. Any
@@ -36,7 +36,7 @@ hybrid_psk(label, base) = keyed BLAKE2s-256, with key = base and
 
 | Handshake | `label` (ASCII) | `base` |
 | --- | --- | --- |
-| Pairing | `pairline-pair-v3 psk` | `k` from the invite |
+| Pairing | `pairline-pair-v4 psk` | `k` from the invite |
 | Session | `pairline-session-v2 psk` | `pair_secret` |
 
 - The responder rejects a public key of the wrong length or with coefficients
@@ -49,7 +49,7 @@ hybrid_psk(label, base) = keyed BLAKE2s-256, with key = base and
 encapsulation randomness 32 bytes of `07`, and `base` 32 bytes of `05`:
 
 ```
-pairing: d92aaebebf71d96fb1a401ba919eb3922cc4048c35d1442ead79ebc74b6c3074
+pairing: 4b4c24ea2193b955895b3e1c2cc0df6b6741a0d1554a4a343d1b24e21bc69112
 session: c4f65d3e3db31f070d74db54a3f935647deafe1c0292c1db2b72600001326288
 ```
 
@@ -67,7 +67,7 @@ pairline://pair?v=1&a=<addrs>&p=<port>&s=<host static>&k=<secret>&n=<name>
 | Field | Meaning |
 | --- | --- |
 | `v` | Invite version, `1` |
-| `a` | Comma-separated IPv4/IPv6 literals of the host |
+| `a` | Comma-separated IPv4/IPv6 literals of the host, 1 to 8, all private (RFC 1918 or unique-local), link-local or loopback |
 | `p` | Host TCP port |
 | `s` | Host static public key, base64url (no padding) |
 | `k` | One-time 32-byte secret, base64url (no padding) |
@@ -86,40 +86,73 @@ hotspot adds no trust: anyone on it still needs `k` to pair and a
 
 The secret is valid for one handshake attempt,
 which must finish (message 3 read by the host) within 120 seconds of the
-invite being created; any failure burns it.
+invite being created; any failure burns it. The host counts time spent asleep,
+and stops answering when the code leaves its screen.
+
+An invite with a malformed or public address is rejected as a whole, so a
+crafted code can't point a phone at the internet or make it look up a name.
 
 ### Handshake
 
-`Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-pair-v3`, PSK =
-`hybrid_psk("pairline-pair-v3 psk", k)`. The joiner is the initiator and uses
+`Noise_XKpsk3_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-pair-v4`, PSK =
+`hybrid_psk("pairline-pair-v4 psk", k)`. The joiner is the initiator and uses
 the host static key from the invite.
 
 ```
 joiner -> host : e, es              payload: ML-KEM public key
-host -> joiner : e, ee              payload: ML-KEM ciphertext || host Hello
-joiner -> host : s, se, psk         payload: joiner Hello
+host -> joiner : e, ee              payload: ML-KEM ciphertext || commitment || host Hello
+joiner -> host : s, se, psk         payload: joiner nonce || joiner Hello
 ```
 
-After the handshake, with `h` the final handshake hash, `check_code` = first
-4 bytes of `derive(h, "check-code")` as a big-endian `u32`, modulo 1,000,000,
-shown as 6 digits.
+Both sides then switch to Noise transport mode, and the host at once sends
+`Envelope { pair_reveal: { nonce } }` with its own nonce.
 
-Both screens show the peer's name and the check code.
+### Check code
+
+The code shows a user that nobody sits between the phones, which could happen
+if the joiner scanned a swapped QR code. Each side has a fresh random 32-byte
+nonce:
+
+- `commitment` = `BLAKE2s-256("pairline-pair-v4 commitment" || host nonce)`.
+- The joiner checks the revealed nonce against the commitment and stops if it
+  differs, before showing anything.
+- `check_code` = first 4 bytes of `derive(h, "pairline-pair-v4 check-code" ||
+  host nonce || joiner nonce)` as a big-endian `u32`, modulo 1,000,000, shown
+  as 6 digits, with `h` the final handshake hash.
+
+Six digits are few enough to search. The host is bound to its nonce before it
+sees the joiner's, and the joiner sends its own before it sees the host's, so
+neither side, nor anyone posing as one, can pick values that give a wanted
+code. Someone in the middle has one chance in a million per attempt.
+
+**Test vector:** with `h` 32 bytes of `01`, the host nonce 32 bytes of `02` and
+the joiner nonce 32 bytes of `03`:
+
+```
+commitment: cf031b7a0cb8dd2aac2acf36dcdf55e64a14bed1b00769d82f8808d952cdb8ea
+check_code: 019735
+```
+
+Both screens show the peer's name and the check code, and both users are asked.
 
 ### Decision
 
-Both sides switch to Noise transport mode. When the host's user taps Accept
-or Decline, the host sends one transport message, then closes:
+The joiner sends `Envelope { pair_confirm: { codes_match } }` once its user has
+compared the codes. After `false` both sides stop and store nothing.
+
+The host sends one transport message, then closes. It accepts only when its own
+user has tapped Accept *and* the joiner confirmed; it may decline at any time.
 
 - Accept: `Envelope { pair_decision: { accepted: true, pair_secret } }`, where
   `pair_secret` is 32 fresh random bytes from the host.
 - Decline: `Envelope { pair_decision: { accepted: false } }`, with no secret.
 
-The joiner stores the peer only on `accepted = true` with a 32-byte
-`pair_secret`; any other message is an error. (A wrong secret fails only at
+The joiner stores the peer only if its user confirmed the code and the host then
+sent `accepted = true` with a 32-byte `pair_secret`; any other message is an
+error, and so is an acceptance before the confirmation. (A wrong secret fails only at
 the host, so the joiner cannot otherwise tell.)
 
-The joiner sends nothing after message 3, so the host reads the connection
+The joiner sends nothing after `pair_confirm`, so the host reads the connection
 while its user decides: if it ends, the joiner has given up (its user
 cancelled, it timed out or it lost the network). The host then stops
 without storing anything or sending a decision. The host stores an accepted
@@ -325,7 +358,10 @@ mismatched builds fail cleanly at the handshake.
 
 History: pairing v2 moved `pair_secret` from a handshake-hash derivation into
 the host's `PairDecision`. Pairing v3 and session v2 added ML-KEM-1024 to the
-PSK. Stored peers and pair secrets from pairing v2 still work. File transfer
+PSK. Pairing v4 added the nonces, the commitment, `PairReveal` and
+`PairConfirm`; before it, the check code came from the handshake hash alone and
+only the host's user was asked. Stored peers and pair secrets from pairing v2
+on still work. File transfer
 added `FileOffer.sent_at_ms` and began using the file messages, without a
 prologue change: an older build ignores file messages, so a file offered to
 it stays waiting. `Close` reasons and `Unpair` came into use the same way: an

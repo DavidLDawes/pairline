@@ -10,7 +10,7 @@ offline delivery. Read `docs/design.md` (full design and decisions) and
 
 - `proto/envelope.proto` — wire messages; compiled into Rust by `p2p-core/build.rs` (protox, no `protoc` needed).
 - `core/` — Rust workspace (MSRV 1.89, edition 2024).
-  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3`; the host's `PairDecision` carries the random `pair_secret`), `session` (`Noise_IKpsk2`, auto-rekey), `files` (file-message limits, BLAKE3 hasher), `hybrid` (ML-KEM-1024 secret mixed into both PSKs). Never opens sockets or touches storage.
+  - `crates/p2p-core` — sans-IO protocol: `keys`, `framing`, `pairing` (`Noise_XKpsk3`; the check code uses a commitment and a nonce from each side; the host's `PairDecision` carries the random `pair_secret`), `session` (`Noise_IKpsk2`, auto-rekey), `files` (file-message limits, BLAKE3 hasher), `hybrid` (ML-KEM-1024 secret mixed into both PSKs). Never opens sockets or touches storage.
   - `crates/p2p-ffi` — UniFFI bindings; library name `pairline_core`, Kotlin package `io.github.davidldawes.pairline.core`; `uniffi-bindgen` binary.
   - `crates/p2p-testkit` — in-memory end-to-end tests over re-chunked framed streams.
   - `fuzz/` — cargo-fuzz targets (nightly, outside the workspace).
@@ -47,7 +47,7 @@ cd android                             # needs Android SDK + NDK, cargo-ndk, Rus
 
 - Every source file starts with `// SPDX-License-Identifier: MPL-2.0` (or the comment syntax of its language).
 - Commits carry a DCO sign-off (`git commit -s`). The initial scaffold commit does not.
-- Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the affected prologue (now `pairline-pair-v3`, `pairline-session-v2`).
+- Any change to bytes on the wire (`proto/`, handshake patterns, prologues, framing) updates `docs/protocol.md` in the same commit. Breaking changes bump the affected prologue (now `pairline-pair-v4`, `pairline-session-v2`).
 - Keep `p2p-core` sans-IO and free of platform code. Key material in `zeroize` types; Kotlin clears `ByteArray` keys after use and never puts keys in `String`s.
 - New Rust dependencies must pass `cargo deny check`.
 
@@ -106,6 +106,7 @@ Done:
   - Space for files on their way is set aside (`FileSpool.reserve`), and texts aren't stored or acknowledged below 32 MiB free; `Allowance` slows a flooding peer.
   - `KeyWrapper` turns the Keystore's `ProviderException` into `GeneralSecurityException`, and an unexpected exception no longer ends the listener or the app. `IdentityStore` keeps only the private key, written atomically, and won't replace a lost identity while phones are paired.
   - Checked between two API 37.1 emulators: an upgrade from version 6; turning files off with one waiting, with 315 MB moving, and while disconnected; Retry afterwards; a text to a nearly full phone (kept waiting, warned, delivered once there was space).
+- Pairing v4 (2026-12-23): the check code now comes from the handshake hash and a nonce from each side, with the host committed to its own first (`PairReveal`); the joiner's user is asked too (`PairConfirm`), and the host can't accept before that. The invite ends when the code leaves the host's screen (not for rotation), and its 2 minutes count sleep. Invites carry at most 8 addresses, all private; IP addresses are parsed in Rust. Both phones need this version to pair; existing pairings keep working. Checked between two API 37.1 emulators over a hotspot: "No" on the joiner after the host had accepted (both told, nothing stored), "Yes" and a text each way, rotating and leaving the screen while the code showed. Not tried: real phones, deep sleep (only with a fake clock in a test). A cryptographer should check the design.
 - Fuzzing (2026-12-22): `session_payloads` ran 15 minutes (121,950 runs, ASan) with no findings.
 - Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
 

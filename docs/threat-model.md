@@ -42,7 +42,7 @@ Findings should name the goal they break.
 | --- | --- | --- |
 | **G1** | Only the two paired phones can read or change what they send | A1, A2 |
 | **G2** | A phone can't be impersonated without its private key and the `pair_secret` | A2, A8 |
-| **G3** | Pairing succeeds only with a phone that has the invite, is within its time and single use, and was accepted by the host's user. The two check codes differ if someone is in the middle | A2, A3 |
+| **G3** | Pairing succeeds only with a phone that has the invite, is within its time and single use, and was accepted by both users. The two check codes differ if someone is in the middle, except by a one in a million chance they can't improve | A2, A3 |
 | **G4** | Recorded sessions stay secret if long-term keys are stolen later, and if X25519 alone or ML-KEM alone is broken | A1, A9 |
 | **G5** | Replayed, reordered or cut-off traffic never shows as a new message, drops a good session, or marks something delivered that wasn't stored | A2 |
 | **G6** | No input from the network, a QR code or a paired phone runs code, reads or writes files outside its place, corrupts the database, or leaves the app unable to start | A2, A4, A8 |
@@ -74,8 +74,9 @@ These need no finding unless they are worse than described.
   the first session message isn't forward secret. [post-quantum.md](post-quantum.md)
   has the cases.
 - Someone with both a phone's private key and a `pair_secret` can pose as it.
-- The way ML-KEM is mixed into the PSK is Pairline's own. It is **in scope** and
-  one of the main things to check.
+- The way ML-KEM is mixed into the PSK is Pairline's own, and so is the
+  commitment behind the check code. They are **in scope** and among the main
+  things to check.
 - `snow` has had one audit, by [Trail of Bits](https://github.com/trailofbits/publications/blob/bf5f47b1b4a53560e36b81655142329751230883/reviews/2024-03-agilebits-snow-securityreview.pdf)
   in January 2024: 10 findings (one medium, one low), 8 of them fixed. Of the
   other two, one doesn't affect the patterns used here and one is the next

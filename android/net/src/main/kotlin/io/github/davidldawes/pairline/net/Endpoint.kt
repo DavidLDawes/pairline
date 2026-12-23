@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 package io.github.davidldawes.pairline.net
 
+import io.github.davidldawes.pairline.core.isIpAddress
+
 /** An IP literal and TCP port. Never a host name, so using one never needs DNS. */
 data class Endpoint(val host: String, val port: Int) {
     override fun toString(): String = if (':' in host) "[$host]:$port" else "$host:$port"
@@ -24,17 +26,11 @@ data class Endpoint(val host: String, val port: Int) {
         }
 
         /** True for an IPv4 or IPv6 literal. */
-        fun isIpLiteral(host: String): Boolean = isIpv4(host) || isIpv6(host)
+        fun isIpLiteral(host: String): Boolean = isIpAddress(host)
 
-        private fun isIpv4(host: String): Boolean {
-            val parts = host.split('.')
-            return parts.size == 4 &&
-                parts.all { p -> p.length in 1..3 && p.all { it in '0'..'9' } && p.toInt() <= 255 }
-        }
+        private fun isIpv4(host: String): Boolean = ':' !in host && isIpAddress(host)
 
-        // A colon is enough to rule out a host name; the socket layer rejects
-        // malformed literals without a lookup.
-        private fun isIpv6(host: String): Boolean =
-            ':' in host && host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+        // Checked in full: Android looks a malformed one up like a host name.
+        private fun isIpv6(host: String): Boolean = ':' in host && isIpAddress(host)
     }
 }

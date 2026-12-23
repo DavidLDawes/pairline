@@ -79,12 +79,19 @@ pub fn pair_in_memory(host_id: &StaticKeypair, joiner_id: &StaticKeypair, chunk:
     to_host.send(&m1)?;
     let m2 = host.read_first(&to_host.recv().expect("m1"))?;
     to_joiner.send(&m2)?;
-    let (m3, joiner_result, mut joiner_session) = joiner.read_reply(&to_joiner.recv().expect("m2"))?;
+    let (m3, joined) = joiner.read_reply(&to_joiner.recv().expect("m2"))?;
     to_host.send(&m3)?;
-    let (host_result, mut host_session) = host.read_final(&to_host.recv().expect("m3"))?;
+    let (reveal, host_result, mut host_session) = host.read_final(&to_host.recv().expect("m3"))?;
+    to_joiner.send(&reveal)?;
+    let (joiner_result, mut joiner_session) = joined.read_reveal(&to_joiner.recv().expect("reveal"))?;
 
-    // Host user compares check codes and taps Accept.
+    // Both users compare check codes; the joiner's confirms and the host's accepts.
     assert_eq!(host_result.check_code, joiner_result.check_code);
+    to_host.send(&pairing::seal_confirm(&mut joiner_session, true)?)?;
+    assert!(pairing::open_confirm(
+        &mut host_session,
+        &to_host.recv().expect("confirm")
+    )?);
     let (decision, host_secret) = pairing::seal_accept(&mut host_session)?;
     to_joiner.send(&decision)?;
     let joiner_secret =

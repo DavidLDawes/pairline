@@ -6,6 +6,7 @@
 //! records. Kotlin owns sockets and storage; it passes received frame
 //! payloads in and writes returned bytes out (framed with [`encode_frame`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use p2p_core::discovery;
@@ -279,6 +280,18 @@ pub struct InviteInfo {
     pub session_port: Option<u16>,
 }
 
+/// Whether `text` is exactly an IPv4 or IPv6 address, with no zone.
+#[uniffi::export]
+pub fn is_ip_address(text: String) -> bool {
+    text.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Whether an invite may name this address: a private or link-local one.
+#[uniffi::export]
+pub fn is_invite_address(text: String) -> bool {
+    pairing::is_invite_address(&text)
+}
+
 /// Parse a scanned QR payload without starting a handshake.
 #[uniffi::export]
 pub fn parse_invite(uri: String) -> R<InviteInfo> {
@@ -301,6 +314,8 @@ pub fn parse_invite(uri: String) -> R<InviteInfo> {
 pub struct PairingHost {
     host: Mutex<Option<pairing::PairingHost>>,
     session: Mutex<Option<Session>>,
+    /// The joiner's user has said that the check codes match.
+    confirmed: AtomicBool,
     invite_uri: String,
 }
 
@@ -330,6 +345,7 @@ impl PairingHost {
         Ok(Arc::new(Self {
             host: Mutex::new(Some(host)),
             session: Mutex::new(None),
+            confirmed: AtomicBool::new(false),
             invite_uri: invite.to_uri(),
         }))
     }
@@ -354,23 +370,40 @@ impl PairingHost {
         Ok(host.read_first(&message)?)
     }
 
-    /// Handle message 3; show the candidate's name and check code, then call
-    /// [`Self::decide`].
-    pub fn read_final(&self, message: Vec<u8>) -> R<PairingCandidate> {
+    /// Handle message 3. Send the reply at once, show the candidate's name and
+    /// check code, and read the joiner's answer with [`Self::read_confirm`];
+    /// then call [`Self::decide`].
+    pub fn read_final(&self, message: Vec<u8>) -> R<PairingReply> {
         let host = self
             .host
             .lock()
             .expect("poisoned")
             .take()
             .ok_or_else(|| state("host finished"))?;
-        let (result, session) = host.read_final(&message)?;
+        let (reveal, result, session) = host.read_final(&message)?;
         *self.session.lock().expect("poisoned") = Some(session);
-        Ok(result.into())
+        Ok(PairingReply {
+            message: reveal,
+            peer: result.into(),
+        })
+    }
+
+    /// Read the joiner's one message after the handshake: whether its user
+    /// says the check codes match.
+    pub fn read_confirm(&self, ciphertext: Vec<u8>) -> R<bool> {
+        let mut session = self.session.lock().expect("poisoned");
+        let matches = pairing::open_confirm(session.as_mut().ok_or_else(|| state("no session"))?, &ciphertext)?;
+        self.confirmed.store(matches, Ordering::SeqCst);
+        Ok(matches)
     }
 
     /// Encrypt the user's Accept/Decline decision. On Accept this generates
-    /// the pair secret to store with the peer.
+    /// the pair secret to store with the peer; the joiner's user must have
+    /// confirmed the check code first.
     pub fn decide(&self, accepted: bool) -> R<HostDecision> {
+        if accepted && !self.confirmed.load(Ordering::SeqCst) {
+            return Err(state("the joiner hasn't confirmed the check code"));
+        }
         let mut session = self
             .session
             .lock()
@@ -396,13 +429,14 @@ impl PairingHost {
 #[derive(uniffi::Object)]
 pub struct PairingJoiner {
     joiner: Mutex<Option<pairing::PairingJoiner>>,
+    joined: Mutex<Option<pairing::PairingJoined>>,
     session: Mutex<Option<Session>>,
     first_message: Vec<u8>,
 }
 
-/// Joiner's reply to the host: message 3 plus the tentative peer.
+/// The host's `PairReveal`, to send at once, plus the tentative peer.
 #[derive(uniffi::Record)]
-pub struct JoinReply {
+pub struct PairingReply {
     pub message: Vec<u8>,
     pub peer: PairingCandidate,
 }
@@ -415,6 +449,7 @@ impl PairingJoiner {
         let (joiner, m1) = pairing::PairingJoiner::start(&identity.into_keypair()?, &invite, &(&hello).into())?;
         Ok(Arc::new(Self {
             joiner: Mutex::new(Some(joiner)),
+            joined: Mutex::new(None),
             session: Mutex::new(None),
             first_message: m1,
         }))
@@ -425,24 +460,43 @@ impl PairingJoiner {
         self.first_message.clone()
     }
 
-    /// Handle message 2. Show the check code, but do not store the peer yet.
-    pub fn read_reply(&self, message: Vec<u8>) -> R<JoinReply> {
+    /// Handle message 2; returns message 3.
+    pub fn read_reply(&self, message: Vec<u8>) -> R<Vec<u8>> {
         let joiner = self
             .joiner
             .lock()
             .expect("poisoned")
             .take()
             .ok_or_else(|| state("joiner finished"))?;
-        let (m3, result, session) = joiner.read_reply(&message)?;
+        let (m3, joined) = joiner.read_reply(&message)?;
+        *self.joined.lock().expect("poisoned") = Some(joined);
+        Ok(m3)
+    }
+
+    /// Handle the host's answer to message 3. Show the check code and ask the
+    /// user whether the other phone shows the same; do not store the peer yet.
+    pub fn read_reveal(&self, ciphertext: Vec<u8>) -> R<PairingCandidate> {
+        let joined = self
+            .joined
+            .lock()
+            .expect("poisoned")
+            .take()
+            .ok_or_else(|| state("no handshake"))?;
+        let (result, session) = joined.read_reveal(&ciphertext)?;
         *self.session.lock().expect("poisoned") = Some(session);
-        Ok(JoinReply {
-            message: m3,
-            peer: result.into(),
-        })
+        Ok(result.into())
+    }
+
+    /// Encrypt this phone's user's answer about the check codes.
+    pub fn confirm(&self, codes_match: bool) -> R<Vec<u8>> {
+        let mut session = self.session.lock().expect("poisoned");
+        let session = session.as_mut().ok_or_else(|| state("no session"))?;
+        Ok(pairing::seal_confirm(session, codes_match)?)
     }
 
     /// Handle the host's decision. A non-null result means accepted: store
-    /// the peer with this pair secret. Null means declined.
+    /// the peer with this pair secret, if this phone's user confirmed the
+    /// check code. Null means declined.
     pub fn read_decision(&self, ciphertext: Vec<u8>) -> R<Option<Vec<u8>>> {
         let mut session = self
             .session
@@ -864,9 +918,13 @@ mod tests {
         assert!(PairingHost::new(none, vec!["10.0.0.2".into()], 4000, hello("Ann"), Some(bad), None).is_err());
         let joiner = PairingJoiner::new(bob, host.invite_uri(), hello("Bob")).unwrap();
         let m2 = host.read_first(joiner.first_message()).unwrap();
-        let reply = joiner.read_reply(m2).unwrap();
-        let host_view = host.read_final(reply.message).unwrap();
-        assert_eq!(host_view.check_code, reply.peer.check_code);
+        let m3 = joiner.read_reply(m2).unwrap();
+        let reply = host.read_final(m3).unwrap();
+        let joiner_view = joiner.read_reveal(reply.message).unwrap();
+        assert_eq!(reply.peer.check_code, joiner_view.check_code);
+        // The host can't accept before the joiner's user has confirmed.
+        assert!(host.decide(true).is_err());
+        assert!(host.read_confirm(joiner.confirm(true).unwrap()).unwrap());
         let decision = host.decide(true).unwrap();
         let host_secret = decision.pair_secret.expect("accepted");
         let joiner_secret = joiner.read_decision(decision.message).unwrap().expect("accepted");

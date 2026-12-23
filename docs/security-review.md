@@ -54,8 +54,8 @@ These are prompts, not suspicions. Look beyond them.
 - **1:** Does the hybrid hold if either half fails, or if the attacker picks the
   public key or ciphertext? Is everything both sides must agree on bound into the
   handshake? Can an invite be used twice, or after it expires, with several
-  connections at once? Is 6 digits enough given when it is compared, and does the
-  joiner's user have any part in accepting? What does a crafted invite make the
+  connections at once? Is 6 digits enough given how the code is built and when it is
+  compared, and can either phone end up paired without both users agreeing? What does a crafted invite make the
   joiner connect to or join?
 - **2:** Can a replayed first message have any lasting effect? Can nonces repeat
   around a rekey, or the two sides disagree on when it happens? What does each

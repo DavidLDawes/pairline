@@ -109,7 +109,8 @@ The ciphertext goes in front of message 2 because the initiator needs it to work
 out the PSK before it can read that message. Changing the ciphertext changes the
 PSK, so the handshake fails.
 
-**Pairing** (`pairline-pair-v3`, still `Noise_XKpsk3`):
+**Pairing** (`pairline-pair-v3`, still `Noise_XKpsk3`; version 4 later added
+32 bytes to messages 2 and 3 for the check code, see [protocol.md](protocol.md)):
 
 ```
 joiner -> host : message 1, payload: ML-KEM public key
