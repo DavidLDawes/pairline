@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.core.location.LocationManagerCompat
 import io.github.davidldawes.pairline.core.CoreException
 import io.github.davidldawes.pairline.core.Identity
@@ -734,7 +735,9 @@ class Messenger private constructor(private val application: Application) {
                         row.outgoing -> spool.sent(row.messageId, row.body)
                         else -> spool.received(row.messageId, row.body)
                     }
-                    FileLine(it.size, it.mimeType, it.state, it.error, moving[row.messageId.toHex()], path)
+                    // The sender's word for the type isn't shown, so it mustn't decide which app opens the file.
+                    val mimeType = if (row.outgoing) it.mimeType else typeByName(row.body, MimeTypeMap.getSingleton()::getMimeTypeFromExtension)
+                    FileLine(it.size, mimeType, it.state, it.error, moving[row.messageId.toHex()], path)
                 }
                 ChatLine(row.id, row.messageId.toHex(), row.body, row.outgoing, row.delivered, row.sentAtMs, file)
             }
@@ -893,7 +896,7 @@ class Messenger private constructor(private val application: Application) {
             if (isNew && stored.file?.state == FileState.AWAITING) announce(peer, "Wants to send you ${stored.body}")
             if (isNew) pace(peer, 0)
             // A text with this ID: nothing matches, so the offer is refused.
-            val file = stored.file ?: return StoredIncoming(-1, ByteArray(0), OfferStatus.DECLINED)
+            val file = stored.file ?: return StoredIncoming("", -1, ByteArray(0), OfferStatus.DECLINED)
             val status = when (file.state) {
                 FileState.DONE -> OfferStatus.COMPLETE
                 FileState.AWAITING -> OfferStatus.AWAITING
@@ -901,7 +904,7 @@ class Messenger private constructor(private val application: Application) {
                 FileState.DELETED -> OfferStatus.DELETED
                 else -> OfferStatus.ACCEPTED
             }
-            return StoredIncoming(file.size, file.hash, status)
+            return StoredIncoming(stored.body, file.size, file.hash, status)
         }
 
         override suspend fun arrived(peer: ByteArray, id: ByteArray) {
@@ -1242,7 +1245,6 @@ class Messenger private constructor(private val application: Application) {
             instance ?: Messenger(context.applicationContext as Application).also { instance = it }
         }
 
-        private const val GENERIC_TYPE = "application/octet-stream"
 
         /** What a MIME type from the other phone must look like to be kept. */
         private val MIME_TYPE = Regex("[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}", RegexOption.IGNORE_CASE)
@@ -1264,6 +1266,6 @@ class Messenger private constructor(private val application: Application) {
     }
 }
 
-private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+internal fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
-private fun String.hexToBytes(): ByteArray = chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+internal fun String.hexToBytes(): ByteArray = chunked(2).map { it.toInt(16).toByte() }.toByteArray()

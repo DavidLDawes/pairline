@@ -106,6 +106,7 @@ Done:
   - Space for files on their way is set aside (`FileSpool.reserve`), and texts aren't stored or acknowledged below 32 MiB free; `Allowance` slows a flooding peer.
   - `KeyWrapper` turns the Keystore's `ProviderException` into `GeneralSecurityException`, and an unexpected exception no longer ends the listener or the app. `IdentityStore` keeps only the private key, written atomically, and won't replace a lost identity while phones are paired.
   - Checked between two API 37.1 emulators: an upgrade from version 6; turning files off with one waiting, with 315 MB moving, and while disconnected; Retry afterwards; a text to a nearly full phone (kept waiting, warned, delivered once there was space).
+- Small fixes (2026-12-23): a repeated offer keeps the first name; a received file's type comes from its extension (`FileTypes.kt`), not from the sender; adverts are looked up newest first, failed ones last, at most 256 remembered (`ResolveQueue`); notifications are told apart by device ID. Checked between two API 37.1 emulators: a notification opened its chat and cleared, a PNG previewed and opened. Not tried: the new lookup order with real adverts.
 - Fuzzing (2026-12-22): `session_payloads` ran 15 minutes (121,950 runs, ASan) with no findings.
 - Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
 

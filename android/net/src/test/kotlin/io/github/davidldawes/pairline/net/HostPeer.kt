@@ -175,11 +175,11 @@ class HostPeer {
 
         override suspend fun offered(peer: ByteArray, offer: FileOffer): StoredIncoming {
             note("the phone offers a file of ${offer.size} bytes")
-            return incoming.getOrPut(offer.id.toHex()) { StoredIncoming(offer.size, offer.hash, OfferStatus.ACCEPTED) }
+            return incoming.getOrPut(offer.id.toHex()) { StoredIncoming(offer.name, offer.size, offer.hash, OfferStatus.ACCEPTED) }
         }
 
         override suspend fun arrived(peer: ByteArray, id: ByteArray) {
-            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.size, s.hash, OfferStatus.COMPLETE) }
+            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.name, s.size, s.hash, OfferStatus.COMPLETE) }
             note("file ${id.toHex().take(8)} is here, hash checked: ${speed(id)}")
             last.remove(id.toHex())
         }
@@ -192,7 +192,7 @@ class HostPeer {
         override suspend fun outgoing(peer: ByteArray, id: ByteArray) = this@HostPeer.outgoing[id.toHex()]
 
         override suspend fun withdrawn(peer: ByteArray, id: ByteArray) {
-            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.size, s.hash, OfferStatus.DELETED) }
+            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.name, s.size, s.hash, OfferStatus.DELETED) }
         }
     }
 
