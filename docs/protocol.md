@@ -253,12 +253,23 @@ FileDone   ------------------------------>  checks length and hash, stores the f
   its user decides (files from that peer aren't auto-accepted). Nothing is
   sent until then. If the session ends first, the sender offers the file
   again on the next one, and the receiver answers from what its user chose.
-- **Refusing.** `FileReject` carries a reason for the sender's user: not
-  enough space, a damaged file (wrong hash, or more bytes than offered), a
-  different file offered under an ID already used, or `declined` when the
-  receiving user said no. The sender stops offering that file. A receiver
-  discards a damaged file. A declined file is declined again if offered
-  again.
+- **Refusing.** `FileReject` from the receiver carries a reason for the
+  sender's user: not enough space, a damaged file (wrong hash, or more bytes
+  than offered), a different file offered under an ID already used,
+  `declined` when the receiving user said no, or `deleted on the other phone`
+  when that user deleted it. The sender stops offering that file. A receiver
+  discards a damaged file. A declined or deleted file is refused again if
+  offered again. A file already acknowledged keeps its state, whatever
+  arrives about it later.
+- **Withdrawing.** The sender sends `FileReject` for its own offer when its
+  user deletes the file before it is acknowledged, with the same reason. The
+  receiver stops waiting for it and discards what arrived; one it holds whole
+  already is kept. Each side knows which way the file goes from the
+  `offer_id`, which only one of them offered. A sender that isn't connected
+  sends it at the start of the next session, once, with no answer expected.
+- **Stopping.** A sender stops between chunks, never inside one, and doesn't
+  send `FileDone` for a file it stopped. The receiver ignores chunks still
+  arriving for a file it no longer receives.
 - **Names.** The name is for display. A receiver never uses it as a path as
   given: it removes path separators, control and formatting characters (such
   as right-to-left overrides) and leading dots first.

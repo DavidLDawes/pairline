@@ -479,7 +479,7 @@ class Messenger private constructor(private val application: Application) {
         combine(store.messagesWith(key.hexToBytes(), SHOWN_MESSAGES), progress) { rows, moving ->
             rows.map { row ->
                 val file = row.file?.let {
-                    val whole = row.outgoing || it.state == FileState.DONE
+                    val whole = it.state != FileState.DELETED && (row.outgoing || it.state == FileState.DONE)
                     val path = when {
                         !whole -> null
                         row.outgoing -> spool.sent(row.messageId, row.body)
@@ -538,6 +538,27 @@ class Messenger private constructor(private val application: Application) {
 
     fun noAppToOpen() = notify("No app on this phone can open that file")
 
+    /**
+     * Delete a file's bytes on this phone; its line stays, marked deleted. A
+     * file still moving stops, and the other phone is told: now if connected,
+     * otherwise (if this phone sends it) on the next connection.
+     */
+    fun deleteFile(peer: PeerRow, line: ChatLine) = attempt("Could not delete the file") {
+        val file = line.file ?: return@attempt
+        val id = line.messageId.hexToBytes()
+        if (!store.deleteFile(peer.key.hexToBytes(), id, outgoing = line.mine)) return@attempt
+        // An outgoing file stops through the outbox, which also tells the other phone later.
+        if (!line.mine && (file.state == FileState.PENDING || file.state == FileState.AWAITING)) {
+            exchanges[peer.key]?.withdraw(id)
+        }
+        withContext(Dispatchers.IO) { spool.delete(id) }
+    }
+
+    /** Offer a file that failed to send again. */
+    fun retryFile(peer: PeerRow, line: ChatLine) = attempt("Could not retry") {
+        store.retryFile(peer.key.hexToBytes(), line.messageId.hexToBytes())
+    }
+
     /** Accept files from [peer] without asking, or ask each time. */
     fun setAutoAcceptFiles(peer: PeerRow, on: Boolean) = attempt("Could not change the setting") {
         store.setAutoAcceptFiles(peer.key.hexToBytes(), on)
@@ -576,6 +597,7 @@ class Messenger private constructor(private val application: Application) {
                 FileState.DONE -> OfferStatus.COMPLETE
                 FileState.AWAITING -> OfferStatus.AWAITING
                 FileState.DECLINED -> OfferStatus.DECLINED
+                FileState.DELETED -> OfferStatus.DELETED
                 else -> OfferStatus.ACCEPTED
             }
             return StoredIncoming(file.size, file.hash, status)
@@ -592,8 +614,12 @@ class Messenger private constructor(private val application: Application) {
         override suspend fun outgoing(peer: ByteArray, id: ByteArray): FileOffer? {
             val row = store.outgoing(peer, id) ?: return null
             val file = row.file ?: return null
-            if (row.delivered || file.state == FileState.FAILED) return null
+            if (row.delivered || file.state == FileState.FAILED || file.state == FileState.DELETED) return null
             return FileOffer(row.messageId, row.body, file.size, file.mimeType, file.hash, row.sentAtMs)
+        }
+
+        override suspend fun withdrawn(peer: ByteArray, id: ByteArray) {
+            store.fileWithdrawn(peer, id, "Deleted by the sender")
         }
     }
 
@@ -670,20 +696,29 @@ class Messenger private constructor(private val application: Application) {
     /**
      * Send everything the peer hasn't acknowledged, then each new text as it is
      * queued. Each goes out once per connection; one whose acknowledgement got
-     * lost goes again on the next, and the other phone ignores the repeat.
+     * lost goes again on the next, and the other phone ignores the repeat. A
+     * file that comes back into the outbox (Retry) is offered again, and one
+     * the user deleted is withdrawn.
      */
     private suspend fun sendOutbox(connection: PeerConnection, files: FileExchange) {
-        var last = 0L
+        // Each row handled on this connection, with the file state it was handled in.
+        val handled = mutableMapOf<Long, Int?>()
         store.outbox(connection.peerStatic).collect { waiting ->
+            handled.keys.retainAll(waiting.mapTo(HashSet()) { it.id })
             for (message in waiting) {
-                if (message.id <= last) continue
                 val file = message.file
-                if (file == null) {
-                    connection.sendText(message.messageId, message.body, message.sentAtMs)
-                } else {
-                    files.offer(FileOffer(message.messageId, message.body, file.size, file.mimeType, file.hash, message.sentAtMs))
+                if (message.id in handled && handled[message.id] == file?.state) continue
+                handled[message.id] = file?.state
+                when {
+                    file == null -> connection.sendText(message.messageId, message.body, message.sentAtMs)
+                    file.state == FileState.DELETED -> {
+                        files.withdraw(message.messageId)
+                        store.markDelivered(connection.peerStatic, listOf(message.messageId))
+                    }
+                    else -> files.offer(
+                        FileOffer(message.messageId, message.body, file.size, file.mimeType, file.hash, message.sentAtMs),
+                    )
                 }
-                last = message.id
             }
         }
     }
