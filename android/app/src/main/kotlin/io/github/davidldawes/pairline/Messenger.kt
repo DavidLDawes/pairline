@@ -216,8 +216,10 @@ class Messenger private constructor(private val application: Application) {
     private var onScreen = false
     private var openChat: String? = null
 
-    /** Outgoing connections go only over Wi-Fi or Ethernet. */
-    private val networks = LocalNetworks(application)
+    /** Connections go only over Wi-Fi, Ethernet or a hotspot. */
+    private val networks = LocalNetworks(application) {
+        hosted?.addresses.orEmpty() + joined?.addresses.orEmpty()
+    }
 
     /** When the user last asked to connect to each peer, to tell them if it refuses. */
     private val askedAt = mutableMapOf<String, Long>()
@@ -235,9 +237,9 @@ class Messenger private constructor(private val application: Application) {
     private var discovered: List<Nearby> = emptyList()
     private val invited = mutableMapOf<String, List<Endpoint>>()
 
-    /** The hotspot this phone runs, or the one it joined. */
-    private var hosted: HostedHotspot? = null
-    private var joined: JoinedHotspot? = null
+    /** The hotspot this phone runs, or the one it joined. [networks] reads them on other threads. */
+    @Volatile private var hosted: HostedHotspot? = null
+    @Volatile private var joined: JoinedHotspot? = null
     private var joinedByHand: CompletableDeferred<Unit>? = null
     private val autoConnects = mutableMapOf<String, Job>()
 
@@ -350,7 +352,7 @@ class Messenger private constructor(private val application: Application) {
                 withServer(DEFAULT_PORT) { server ->
                     _state.update { it.copy(port = server.localPort) }
                     coroutineScope {
-                        launch { SessionListener(device, store).run(server, ::attach) }
+                        launch { SessionListener(device, store, networks).run(server, ::attach) }
                         launch { discover(server.localPort) }
                     }
                 }
@@ -482,6 +484,7 @@ class Messenger private constructor(private val application: Application) {
                 step = step,
                 hotspot = hotspot,
                 sessionPort = if (hotspot != null) state.value.port else null,
+                filter = networks,
             )
         }
 

@@ -39,15 +39,27 @@ pub const MAX_PLAINTEXT: usize = MAX_NOISE_MSG - TAG_LEN;
 /// Longest `Close` reason, in UTF-8 bytes.
 pub const MAX_CLOSE_REASON_BYTES: usize = 255;
 
-/// Check a received session message against its limits: file messages (see
-/// [`crate::files::check`]) and the `Close` reason. Other messages pass.
+/// Length of a message ID: a UUIDv7.
+pub const MESSAGE_ID_LEN: usize = 16;
+/// Most message IDs in one `Ack`.
+pub const MAX_ACK_IDS: usize = 64;
+
+/// Check a session message against its limits (docs/protocol.md, "Transport"
+/// and "Files"). Messages without limits pass.
 pub fn check(body: &Body) -> Result<()> {
-    if let Body::Close(c) = body
-        && c.reason.len() > MAX_CLOSE_REASON_BYTES
-    {
-        return Err(Error::Malformed("close reason too long"));
+    let ensure = |ok: bool, what| if ok { Ok(()) } else { Err(Error::Malformed(what)) };
+    match body {
+        Body::Text(t) => ensure(t.message_id.len() == MESSAGE_ID_LEN, "message ID must be 16 bytes"),
+        Body::Ack(a) => {
+            ensure(a.message_ids.len() <= MAX_ACK_IDS, "too many message IDs in one Ack")?;
+            ensure(
+                a.message_ids.iter().all(|id| id.len() == MESSAGE_ID_LEN),
+                "message ID must be 16 bytes",
+            )
+        }
+        Body::Close(c) => ensure(c.reason.len() <= MAX_CLOSE_REASON_BYTES, "close reason too long"),
+        _ => crate::files::check(body),
     }
-    crate::files::check(body)
 }
 
 /// Send a `Rekey` after this many messages in one direction...
@@ -217,6 +229,32 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn message_ids_are_limited() {
+        use crate::proto::Ack;
+        let text = |n: usize| {
+            Body::Text(Text {
+                message_id: vec![1; n],
+                body: "hi".into(),
+                sent_at_ms: 1,
+            })
+        };
+        assert!(check(&text(16)).is_ok());
+        for n in [0, 15, 17, 60_000] {
+            assert!(matches!(check(&text(n)), Err(Error::Malformed(_))), "{n} bytes");
+        }
+        let ack = |ids: usize, n: usize| {
+            Body::Ack(Ack {
+                message_ids: vec![vec![1; n]; ids],
+            })
+        };
+        assert!(check(&ack(0, 0)).is_ok());
+        assert!(check(&ack(MAX_ACK_IDS, 16)).is_ok());
+        assert!(check(&ack(MAX_ACK_IDS + 1, 16)).is_err());
+        assert!(check(&ack(1, 0)).is_err());
+        assert!(check(&ack(1, 17)).is_err());
+    }
 
     #[test]
     fn close_reasons_are_limited() {

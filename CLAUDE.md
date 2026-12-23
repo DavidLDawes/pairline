@@ -100,6 +100,7 @@ Done:
   - Fixed: transfers crossed the main thread and redrew the chat for every chunk (300 MB went from 4.7 to 8.4 MiB/s; 6.0 with the screen off). Reading a chat re-advertised the phone. The chat didn't follow texts that came while it was away.
   - Fixed: "Pair a phone" had no label for screen readers, nor did the menu's checkboxes say whether they were checked. Checked in the accessibility tree on an emulator, not by ear.
   - Release builds keep exception class names, so logs name them.
+- Connection hardening (2026-12-23): the keep-alive notices a silent peer even while a send is blocked, and one that talks but never reads; incoming connections are closed unread unless they arrive on Wi-Fi, Ethernet, a hotspot or loopback (`SocketFilter`, `LocalNetworks`); a bad answer at one address no longer stops the next being tried; message IDs must be 16 bytes, at most 64 per `Ack`. Checked between two API 37.1 emulators: mobile data (`eth0` there) refused, Wi-Fi and loopback answered, pairing and texts both ways over a hotspot at its real addresses.
 - Fuzzing (2026-12-22): `session_payloads` ran 15 minutes (121,950 runs, ASan) with no findings.
 - Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
 

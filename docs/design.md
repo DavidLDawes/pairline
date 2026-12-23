@@ -124,7 +124,7 @@ Paired phones find each other with DNS-SD and open a fresh Noise session every t
 | `FileOffer` / `FileAccept` / `FileReject` | Name, size, MIME type, BLAKE3 hash |
 | `FileChunk` | Offer ID, offset, up to 60 KiB of data |
 | `FileDone` | Offer ID; receiver checks the hash |
-| `Ping` / `Pong` | Keep-alive every 30 s; drop after 3 misses |
+| `Ping` / `Pong` | Keep-alive every 30 s; drop after 3 misses, also while sending is blocked |
 | `Rekey` | Both sides call `rekey()` after 2^20 messages or 1 GiB |
 | `Unpair` / `Close` | Teardown |
 | `PairDecision` | Host's accept/decline, sent once after pairing |
@@ -181,7 +181,7 @@ NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off conne
   - Android doesn't say which address the hotspot has. It is the private IPv4 address on an interface that no joined network uses; Android 17 also lists the hotspot as a network, marked local.
   - Many phones leave their own Wi-Fi while they run or join a hotspot, which drops sessions there until it ends. A moto g (2026) does as host, keeping mobile data, and is back on its Wi-Fi about 20 s after Stop.
   - Discovery over the hotspot worked between emulators but not between a moto g and a PC, for reasons not yet known. Pairing over it doesn't need discovery.
-- **Several networks:** outgoing connections (sessions and pairing) are bound to a Wi-Fi or Ethernet `Network` (`Network.bindSocket`, in `LocalNetworks`), preferring the one with a route to the address, so traffic never leaks to mobile data; with neither, connecting fails with "this phone isn't on Wi-Fi". Still to do: detect VPNs that capture LAN traffic and tell the user.
+- **Several networks:** outgoing connections (sessions and pairing) are bound to a Wi-Fi or Ethernet `Network` (`Network.bindSocket`, in `LocalNetworks`), preferring the one with a route to the address, so traffic never leaks to mobile data; with neither, connecting fails with "this phone isn't on Wi-Fi". The listeners are open on every interface, so incoming connections are closed unread unless they arrive on Wi-Fi, Ethernet or this phone's hotspot (or from the phone itself, for `adb forward`). Still to do: detect VPNs that capture LAN traffic and tell the user.
 - **Addresses change:** the QR lists all current addresses (IPv4 and IPv6 non-link-local); reconnects always rediscover via NSD, never reuse stored IPs.
 - **NSD reliability** varies by vendor. Add a manual retry, and fall back to scanning a fresh QR, which carries the address.
 

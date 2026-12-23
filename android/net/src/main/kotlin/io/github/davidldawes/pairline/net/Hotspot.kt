@@ -169,6 +169,10 @@ class JoinedHotspot private constructor(
     private val manager: ConnectivityManager,
     private val callback: ConnectivityManager.NetworkCallback,
 ) : SocketBinder, Closeable {
+    /** This phone's addresses on it now. */
+    val addresses: List<String>
+        get() = manager.getLinkProperties(network)?.linkAddresses.orEmpty().mapNotNull { it.address.hostAddress }
+
     override fun bind(socket: Socket, endpoint: Endpoint) = network.bindSocket(socket)
 
     override fun close() {
