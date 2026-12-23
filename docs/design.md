@@ -52,7 +52,7 @@ Each decision below lists the options considered, with the chosen one first.
 | App language and UI | **Kotlin + Compose**; Flutter; React Native; Kotlin Multiplatform | Kotlin + Compose. Native access to NSD, Keystore, CameraX and services with no bridge. Flutter and React Native add a layer exactly where this app is platform-heavy. |
 | Where the protocol lives | **Rust core via UniFFI**; pure Kotlin | Rust. Memory-safe, unit-testable on a laptop, portable to iOS or desktop. Cost: an NDK build (cargo-ndk) and about 1–2 MB of `.so` per ABI. Pure Kotlin is the simpler fallback (see Risks). |
 | Secure channel | **Noise Framework**; TLS 1.3 with pinned self-signed certs; hand-rolled ECDH + AEAD | Noise. Built for pinned raw public keys, small, and has formal analyses of its patterns. TLS works but certificate plumbing adds bulk for no gain. Hand-rolled schemes are where bugs live. |
-| Noise library | **`snow` (Rust)**; Signal's `noise-java` fork; newer Kotlin ports | `snow`: active, rev-34 complete except the fallback modifier, widely used. It is unaudited ([snow](https://github.com/mcginty/snow)), so wrap it with test vectors and fuzzing. |
+| Noise library | **`snow` (Rust)**; Signal's `noise-java` fork; newer Kotlin ports | `snow`: active, rev-34 complete except the fallback modifier, widely used. It was audited once, before 0.10 ([Trail of Bits, 2024](https://github.com/trailofbits/publications/blob/bf5f47b1b4a53560e36b81655142329751230883/reviews/2024-03-agilebits-snow-securityreview.pdf)), so wrap it with test vectors and fuzzing. |
 | Cipher suite | **25519 / ChaChaPoly / BLAKE2s**; P-256 / AES-GCM | 25519 + ChaChaPoly: constant-time and fast on phones without AES instructions. |
 | Pairing | **QR code + one-time secret**; 6-digit code via PAKE; SAS comparison after plain `XX`; Bluetooth; NFC | QR only. The 6-digit code was dropped on 2026-12-20: SPAKE2 relies on the same maths as X25519, so if that is broken, one recording reveals the pair secret. A plain SAS check is weak: a man-in-the-middle can grind ephemeral keys until two 6-digit codes collide (about 2^20 tries) unless the protocol adds a commitment round. A PAKE gives the attacker one guess per attempt. |
 | Transport | **TCP on the LAN**; UDP + custom reliability; WebRTC; Wi-Fi Direct; Wi-Fi Aware | TCP: reliable, ordered, simple. WebRTC drags in signalling and ICE for no benefit on one LAN. Wi-Fi Direct and Aware are flaky across vendors; keep them as later fallbacks. |
@@ -141,7 +141,7 @@ One hardware-backed Keystore key protects everything else. App data on disk is c
 2. **Identity key:** the X25519 static private key is created in software, because `snow` needs the raw scalar. It is stored only after AES-GCM wrapping with the Keystore key. Keystore's own X25519 support can't feed `snow`, and it isn't on every device.
 3. **Database key:** a random 32-byte SQLCipher raw key, wrapped the same way. It stays in memory while the database is open. If it is lost or wrong, opening fails and the file is kept. SQLCipher holds peers, pair secrets, messages and the outbox.
 4. **Received files:** written to app-private storage by default. An explicit **Save** copies a file out through the Storage Access Framework; after that, it is the user's. **Open** lets one app the user picks read that one file, through a `FileProvider` that covers only whole files. Files rely on Android's file-based encryption, not SQLCipher; the database holds their names, sizes and hashes. A file from a paired phone is accepted if there is room for it plus 64 MiB, and if the user agrees: each peer has an **Auto-accept files** setting (decided 2026-12-21, built the same day), off by default. With it on, files are accepted at once; with it off, the offer shows in the chat with Accept and Decline, and a notification if the chat isn't on screen. The About page tells users that files rely on Android's encryption, not the database's. Sent files are copied in when the user picks them, so a transfer can resume even if the original moves.
-5. **In memory:** the Rust core keeps keys in `zeroize` types and wipes session keys on close. Kotlin passes key material as `ByteArray` and clears it after use, never as `String`.
+5. **In memory:** the Rust core keeps its own copies of keys in `zeroize` types. `snow` doesn't wipe the copies it holds, including session keys, so those can stay in memory after use. Kotlin passes key material as `ByteArray` and clears it after use, never as `String`.
 
 **Optional app lock:** a second Keystore key that requires biometric or device-credential authentication (`setUserAuthenticationRequired`). It gates opening the database. Without it, data is protected while the phone is locked but readable by anyone who unlocks it.
 
@@ -289,7 +289,7 @@ Pin exact versions at project start. The ones named here were current as of this
 | Layer | Library / tool | Role |
 | --- | --- | --- |
 | Rust core | [`snow`](https://github.com/mcginty/snow) 0.10 | Noise handshakes and transport |
-| Rust core | [`ml-kem`](https://docs.rs/ml-kem) 0.3 (RustCrypto) | Post-quantum half of the hybrid handshakes; unaudited, like `snow` |
+| Rust core | [`ml-kem`](https://docs.rs/ml-kem) 0.3 (RustCrypto) | Post-quantum half of the hybrid handshakes; unaudited |
 | Rust core | `blake2`, `blake3`, `zeroize`, `getrandom` | Tag and key derivation, file hashes, key hygiene, randomness |
 | Rust core | `prost` (+ `protox` at build time) | Protobuf wire messages |
 | Bridge | [UniFFI](https://github.com/mozilla/uniffi-rs) 0.33 + `cargo-ndk` | Kotlin bindings, builds for arm64-v8a, armeabi-v7a, x86_64 |
@@ -311,11 +311,11 @@ Pin exact versions at project start. The ones named here were current as of this
 
 ## Risks, open questions and build order
 
-The main risks are unaudited crypto crates and Wi-Fi networks that block phone-to-phone traffic. Both have a fallback planned.
+The main risks are crypto crates with little or no auditing and Wi-Fi networks that block phone-to-phone traffic. Both have a fallback planned.
 
 **Risks**
 
-- **Unaudited libraries:** neither `snow` nor `ml-kem` has a formal third-party audit. Mitigate with official Noise test vectors, interop tests against a second implementation (for example Go `flynn/noise`), fuzzing, and an external review before release.
+- **Library assurance:** `snow` had one third-party audit, in 2024, before the 0.10 release used here; `ml-kem` has had none. Mitigate with official Noise test vectors, interop tests against a second implementation (for example Go `flynn/noise`), fuzzing, and an external review before release.
 - **Rust build complexity:** NDK toolchains, ABI splits and UniFFI version bumps cost time. If that outweighs the benefit, the fallback is pure Kotlin: a maintained Noise port on the JCA (X25519 and ChaCha20-Poly1305 are in Conscrypt), with the same protocol and wire format.
 - **Client isolation:** common on public and office Wi-Fi. The hotspot fallback covers it, at the cost of more permissions and a clumsier flow.
 - **Vendor NSD bugs:** the QR path doesn't depend on NSD, but reconnects do. Plan device-lab testing on Samsung, Xiaomi and Pixel.

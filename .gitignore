@@ -27,3 +27,34 @@ captures/
 .DS_Store
 .vscode/
 *.swp
+
+# This repository is public. Never commit what is below.
+
+# Security review findings: problems stay private until fixed (SECURITY.md)
+review-findings/
+
+# Signing keys, passwords and tokens
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+signing.properties
+.env
+.env.*
+google-services.json
+
+# Test pairings, and dumps that can hold keys or messages
+invite.txt
+peer-moto/
+*.hprof
+*.db
+*.sqlite
+*.log
+bugreport*.zip
+logcat*.txt
+
+# Personal settings
+.claude/settings.local.json
+CLAUDE.local.md
+.vs/

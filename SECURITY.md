@@ -23,6 +23,6 @@ Known limitations, documented in [docs/design.md](docs/design.md):
   combined is our own and has not been reviewed. Names and identity keys sent
   early in a handshake have X25519 protection only. See
   [docs/post-quantum.md](docs/post-quantum.md).
-- The Noise (`snow`) and ML-KEM (`ml-kem`) libraries have not been formally
-  audited.
+- The Noise library (`snow`) was audited once, in 2024, before the version used
+  here. The ML-KEM library (`ml-kem`) has not been formally audited.
 - A compromised or rooted phone is out of scope.
