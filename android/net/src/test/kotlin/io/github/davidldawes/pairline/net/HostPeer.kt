@@ -11,10 +11,14 @@ import java.io.IOException
 import java.net.InetAddress
 import java.security.SecureRandom
 import java.time.LocalTime
+import java.util.concurrent.ConcurrentHashMap
 import javax.jmdns.JmDNS
 import javax.jmdns.ServiceEvent
 import javax.jmdns.ServiceInfo
 import javax.jmdns.ServiceListener
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -35,6 +39,13 @@ import org.junit.Test
  *   as the app would, send a text and log what arrives, for
  *   `-PhostPeerSeconds` (default 120). `-PhostPeerAddress` is the computer's
  *   address on the phone's network.
+ * - `-PhostPeerMode=connect`: the same without discovery. `-PhostPeerAddress`
+ *   is the phone's `address:port`; it reconnects when the connection ends.
+ *
+ * Once connected it takes every file offered, into `<dir>/files`, and logs how
+ * fast each went. To make it send something, write lines to `<dir>/send.txt`,
+ * which it reads and deletes: `text <words>` or `file <path>`. A file is offered
+ * again on the next connection until the phone has it.
  */
 class HostPeer {
     private val dir = System.getProperty("pairline.hostPeer")?.let(::File)
@@ -51,17 +62,162 @@ class HostPeer {
         note("device ID ${deviceId(identity.publicKey).toHex()}")
         when (System.getProperty("pairline.hostPeerMode", "discover")) {
             "pair" -> pair(device)
+            "connect" -> connect(device)
             else -> discover(device, identity.publicKey)
         }
     }
 
     private suspend fun pair(device: LocalDevice) {
         val invite = File(dir, "invite.txt").readText().trim()
-        val paired = joinPairing(invite, device, onCandidate = { note("check code ${it.checkCode}") }) { peer ->
+        val started = System.nanoTime()
+        val paired = joinPairing(invite, device, onCandidate = { note("check code ${it.checkCode} after ${since(started)} ms") }) { peer ->
             File(dir, "peer").writeText("${peer.peerStatic.toHex()}\n${peer.pairSecret.toHex()}\n${peer.displayName}\n")
         }
         note(if (paired) "paired" else "declined")
     }
+
+    /** Greet the phone and log what arrives until the connection ends. */
+    private suspend fun talk(connection: PeerConnection) = coroutineScope {
+        note("connected (${if (connection.outgoing) "this computer" else "the phone"} opened it)")
+        val files = Files(connection, CoroutineScope(coroutineContext + Job()))
+        val orders = launch { obey(connection, files) }
+        try {
+            val now = System.currentTimeMillis()
+            connection.sendText(newMessageId(now), "hello from the test computer", now)
+            outgoing.values.forEach { files.offer(it) }
+            connection.run { event ->
+                when (event) {
+                    is PeerEvent.TextReceived -> note("text from the phone: ${event.body}")
+                    is PeerEvent.Delivered -> {
+                        note("the phone stored ${event.messageIds.size} message(s)")
+                        files.delivered(event.messageIds)
+                    }
+                    is PeerEvent.File -> files.exchange.handle(event)
+                }
+            }
+        } catch (e: IOException) {
+            note("connection ended: ${e.message}")
+        } finally {
+            orders.cancel()
+            files.stop()
+        }
+    }
+
+    /** Send what `<dir>/send.txt` asks for, as it appears. */
+    private suspend fun obey(connection: PeerConnection, files: Files) {
+        val commands = File(dir, "send.txt")
+        while (true) {
+            delay(500)
+            // Renamed first, so a line isn't read half written or twice.
+            val taken = File(dir, "send.taken")
+            if (!commands.exists() || !commands.renameTo(taken)) continue
+            for (line in taken.readLines()) {
+                val (verb, rest) = line.split(' ', limit = 2).takeIf { it.size == 2 } ?: continue
+                val now = System.currentTimeMillis()
+                val id = newMessageId(now)
+                when (verb) {
+                    "text" -> connection.sendText(id, rest, now)
+                    "file" -> {
+                        val name = File(rest).name
+                        val (size, hash) = File(rest).inputStream().use { spool.import(it, id, name) }
+                        val offer = FileOffer(id, name, size, "application/octet-stream", hash, now)
+                        outgoing[id.toHex()] = offer
+                        files.offer(offer)
+                    }
+                }
+            }
+            taken.delete()
+        }
+    }
+
+    /** Files the phone doesn't have yet, by hex ID. */
+    private val outgoing = ConcurrentHashMap<String, FileOffer>()
+    private val spool by lazy { FileSpool(File(dir, "files")) }
+    private val incoming = ConcurrentHashMap<String, StoredIncoming>()
+
+    private inner class Files(connection: PeerConnection, private val scope: CoroutineScope) : FileLedger {
+        /** When each file started moving here, and from which byte. */
+        private val starts = ConcurrentHashMap<String, Pair<Long, Long>>()
+        private val last = ConcurrentHashMap<String, Long>()
+        val exchange = FileExchange(connection, spool, this, scope) { id, bytes ->
+            if (bytes != null) {
+                starts.putIfAbsent(id, System.nanoTime() to bytes)
+                last[id] = bytes
+            }
+        }
+
+        suspend fun offer(file: FileOffer) {
+            note("offering ${file.name}, ${file.size} bytes")
+            exchange.offer(file)
+        }
+
+        fun delivered(ids: List<ByteArray>) {
+            for (id in ids) {
+                val file = outgoing.remove(id.toHex()) ?: continue
+                note("the phone has ${file.name}: ${speed(id)}")
+                last.remove(id.toHex())
+            }
+        }
+
+        fun stop() {
+            last.forEach { (id, bytes) -> note("file ${id.take(8)} was at $bytes bytes") }
+            exchange.stopped()
+            scope.cancel()
+        }
+
+        private fun speed(id: ByteArray): String {
+            val (from, first) = starts[id.toHex()] ?: return "nothing moved"
+            val ms = since(from).coerceAtLeast(1)
+            val bytes = last.getValue(id.toHex()) - first
+            return "$bytes bytes in $ms ms (${"%.1f".format(bytes / 1048.576 / ms)} MiB/s)"
+        }
+
+        override suspend fun offered(peer: ByteArray, offer: FileOffer): StoredIncoming {
+            note("the phone offers a file of ${offer.size} bytes")
+            return incoming.getOrPut(offer.id.toHex()) { StoredIncoming(offer.size, offer.hash, OfferStatus.ACCEPTED) }
+        }
+
+        override suspend fun arrived(peer: ByteArray, id: ByteArray) {
+            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.size, s.hash, OfferStatus.COMPLETE) }
+            note("file ${id.toHex().take(8)} is here, hash checked: ${speed(id)}")
+            last.remove(id.toHex())
+        }
+
+        override suspend fun failed(peer: ByteArray, id: ByteArray, outgoing: Boolean, reason: String) {
+            if (outgoing) this@HostPeer.outgoing.remove(id.toHex())
+            note("file ${id.toHex().take(8)} failed: $reason")
+        }
+
+        override suspend fun outgoing(peer: ByteArray, id: ByteArray) = this@HostPeer.outgoing[id.toHex()]
+
+        override suspend fun withdrawn(peer: ByteArray, id: ByteArray) {
+            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.size, s.hash, OfferStatus.DELETED) }
+        }
+    }
+
+    private suspend fun connect(device: LocalDevice) {
+        val (keyHex, secretHex) = File(dir, "peer").readLines()
+        val (host, port) = System.getProperty("pairline.hostPeerAddress")!!.split(":")
+        withTimeoutOrNull(seconds * 1000) {
+            while (true) {
+                val started = System.nanoTime()
+                try {
+                    val connection =
+                        PeerConnection.open(listOf(Endpoint(host, port.toInt())), device, keyHex.hexToBytes(), secretHex.hexToBytes())
+                    note("handshake done after ${since(started)} ms")
+                    talk(connection)
+                } catch (e: IOException) {
+                    note("could not connect: ${e.message}")
+                }
+                delay(3_000)
+            }
+        }
+        note("stopped after $seconds s")
+    }
+
+    private val seconds get() = (System.getProperty("pairline.hostPeerSeconds") ?: "120").toLong()
+
+    private fun since(nanos: Long) = (System.nanoTime() - nanos) / 1_000_000
 
     private suspend fun discover(device: LocalDevice, own: ByteArray) {
         val (keyHex, secretHex, name) = File(dir, "peer").readLines()
@@ -72,7 +228,6 @@ class HostPeer {
         }
         val goFirst = lower(deviceId(own), deviceId(peerKey))
         note("peer $name; ${if (goFirst) "this computer" else "the phone"} has the lower ID and connects first")
-        val seconds = (System.getProperty("pairline.hostPeerSeconds") ?: "120").toLong()
         val address = InetAddress.getByName(System.getProperty("pairline.hostPeerAddress")!!)
         withTimeoutOrNull(seconds * 1000) {
             withServer(47470) { server ->
@@ -80,19 +235,8 @@ class HostPeer {
                     var connected = false
                     fun talk(connection: PeerConnection) = launch {
                         connected = true
-                        note("connected (${if (connection.outgoing) "this computer" else "the phone"} opened it)")
                         try {
-                            val now = System.currentTimeMillis()
-                            connection.sendText(newMessageId(now), "hello from the test computer", now)
-                            connection.run { event ->
-                                when (event) {
-                                    is PeerEvent.TextReceived -> note("text from the phone: ${event.body}")
-                                    is PeerEvent.Delivered -> note("the phone stored ${event.messageIds.size} text(s)")
-                                    is PeerEvent.File -> note("a file message (not handled here)")
-                                }
-                            }
-                        } catch (e: IOException) {
-                            note("connection ended: ${e.message}")
+                            this@HostPeer.talk(connection)
                         } finally {
                             connected = false
                         }
