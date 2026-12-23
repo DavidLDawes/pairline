@@ -238,8 +238,8 @@ class PeerConnection private constructor(
         /** [ClosedByPeer.reason] when the other phone sent `Unpair`; never sent as a `Close` reason. */
         const val UNPAIRED = "unpaired"
 
-        /** Message 1 without its Hello: Noise's 96 bytes and an ML-KEM-1024 public key. */
-        private const val MIN_FIRST_MESSAGE = 96 + 1568
+        /** Message 1 without its Hello: Noise's 96 bytes, an ML-KEM-1024 public key, the session number and its proof. */
+        private const val MIN_FIRST_MESSAGE = 96 + 1568 + 8 + 32
 
         /** Longest text in UTF-8, leaving room for the envelope in one Noise message. */
         const val MAX_TEXT_BYTES = 60 * 1024
@@ -248,19 +248,24 @@ class PeerConnection private constructor(
          * Connect to a paired peer, trying [endpoints] in order. Whatever
          * goes wrong at one, the next is still tried: anyone on the network
          * could be answering there. Throws the last failure if none works.
+         *
+         * [nextNumber] gives each attempt its session number, higher than any
+         * before with this peer and already stored: the other phone ignores
+         * one it has seen.
          */
         suspend fun open(
             endpoints: List<Endpoint>,
             device: LocalDevice,
             peerStatic: ByteArray,
             pairSecret: ByteArray,
+            nextNumber: suspend () -> Long,
             binder: SocketBinder = SocketBinder.ANY,
         ): PeerConnection {
             require(endpoints.isNotEmpty()) { "no address to try" }
             var failure: Exception? = null
             for (endpoint in endpoints) {
                 try {
-                    return open(endpoint, device, peerStatic, pairSecret, binder)
+                    return open(endpoint, device, peerStatic, pairSecret, nextNumber, binder)
                 } catch (e: IOException) {
                     failure = e
                 } catch (e: CoreException) {
@@ -276,11 +281,13 @@ class PeerConnection private constructor(
             device: LocalDevice,
             peerStatic: ByteArray,
             pairSecret: ByteArray,
+            nextNumber: suspend () -> Long,
             binder: SocketBinder = SocketBinder.ANY,
         ): PeerConnection {
             val connection = FramedConnection.connect(endpoint, binder = binder)
             return handshake(connection) {
-                device.withIdentity { SessionInitiator(it, peerStatic, pairSecret, device.hello) }.use { initiator ->
+                val number = nextNumber()
+                device.withIdentity { SessionInitiator(it, peerStatic, pairSecret, number, device.hello) }.use { initiator ->
                     connection.send(initiator.firstMessage())
                     val session = initiator.readReply(connection.receive())
                     // The responder treats us as connected only once a
@@ -292,7 +299,8 @@ class PeerConnection private constructor(
         }
 
         /**
-         * Answer an incoming connection. Message 1 can be a replay, so this
+         * Answer an incoming connection. A repeated message 1 gets no answer,
+         * but one that was held back could still come from anyone, so this
          * waits for the first valid transport message before returning.
          */
         internal suspend fun accept(

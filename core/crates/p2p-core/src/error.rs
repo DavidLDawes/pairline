@@ -23,6 +23,9 @@ pub enum Error {
     /// A peer presented a static key that is not in the paired-peer table.
     #[error("unknown peer")]
     UnknownPeer,
+    /// Message 1 of a session was seen before, or is older than one that was.
+    #[error("session already used")]
+    Replayed,
 
     /// The pairing invite's time-to-live has passed.
     #[error("pairing invite expired")]

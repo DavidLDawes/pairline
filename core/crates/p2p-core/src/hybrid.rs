@@ -40,7 +40,7 @@ impl Purpose {
     fn label(self) -> &'static [u8] {
         match self {
             Purpose::Pairing => b"pairline-pair-v4 psk",
-            Purpose::Session => b"pairline-session-v2 psk",
+            Purpose::Session => b"pairline-session-v3 psk",
         }
     }
 }
@@ -158,7 +158,7 @@ mod tests {
         let (_, pairing) = respond_with(Purpose::Pairing, &BASE, kem.public(), &[7; 32]).unwrap();
         assert_eq!(
             keys::hex(&*session),
-            "c4f65d3e3db31f070d74db54a3f935647deafe1c0292c1db2b72600001326288"
+            "3d82cdfd5f8cb15617e45b6236389ea29daf2ceb11a3f11fef6ad29764dd1dfd"
         );
         assert_eq!(
             keys::hex(&*pairing),

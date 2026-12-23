@@ -48,7 +48,7 @@ Findings should name the goal they break.
 | **G6** | No input from the network, a QR code or a paired phone runs code, reads or writes files outside its place, corrupts the database, or leaves the app unable to start | A2, A4, A8 |
 | **G7** | A stranger can't exhaust memory, storage, battery or connection slots for long. A paired phone can't fill storage beyond what the user agreed to | A2, A8 |
 | **G8** | A paired phone can't act as another paired phone, or reach another chat's texts and files | A8 |
-| **G9** | Someone who isn't paired can't link a phone's adverts across time windows by their contents, or tell from them who is paired with whom | A5 |
+| **G9** | Someone who isn't paired can't link a phone's adverts across time windows by their contents, or tell from them who is paired with whom. Copying them is a known limit, below | A5 |
 | **G10** | Copied app storage is useless without the phone's Keystore; backups and device transfers hold nothing | A6 |
 | **G11** | On a phone set to hide sensitive content, the lock screen shows no names or contents. Logs never hold contents, keys, invites or passwords | A6, A7 |
 | **G12** | Other apps get only the single files the user opens or saves, and can't start pairing, sending or accepting | A7 |
@@ -68,6 +68,14 @@ These need no finding unless they are worse than described.
   app lock yet.
 - Sizes, timing, addresses and the mDNS host name are visible on the network.
   The number of tags hints at how many phones are paired.
+- Someone who copies a phone's adverts and repeats them before they expire
+  (at most 20 minutes) makes the phones paired with it connect to the copier.
+  They can't get in, but the attempts show which phones nearby are paired with
+  the one copied. Tying the adverts to an address wouldn't prevent it, since
+  someone on the network can take over an address too.
+- A session's first message that was held back, and so never arrived, gets one
+  reply when someone else delivers it later. They can't get in, but the reply
+  shows which phone that is. Repeated messages get none.
 - Anyone on the network can use up an invite by sending a bad first message,
   or block connections. Trying again costs a new code.
 - Names and identity keys sent before the PSK are protected by X25519 only, and

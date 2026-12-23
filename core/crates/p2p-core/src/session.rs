@@ -9,7 +9,8 @@
 //! forward secret, also against a later break of X25519.
 //!
 //! ```text
-//!   initiator -> responder : e, es, s, ss      (ML-KEM public key, initiator Hello)
+//!   initiator -> responder : e, es, s, ss      (ML-KEM public key, session number,
+//!                                               proof, initiator Hello)
 //!   responder -> initiator : ML-KEM ciphertext, then
 //!                            e, ee, se, psk    (responder Hello)
 //! ```
@@ -17,17 +18,43 @@
 //! The responder learns the initiator's static key from message 1, looks up
 //! its pair secret, and only then sets the PSK. The ciphertext travels in
 //! front of message 2, because the initiator needs it to read that message.
+//!
+//! Message 1 can be recorded and sent again, and a reply to it would tell
+//! anyone, anywhere, which phone this is. So it carries a number that the
+//! initiator raises for every session, and the responder answers only one
+//! higher than any before. The number comes with a proof made from the pair
+//! secret, so recordings from an earlier pairing are worthless and both sides
+//! start counting afresh when they pair again.
 
 use prost::Message;
 use zeroize::Zeroizing;
 
 use crate::hybrid::{self, EphemeralKem, Purpose};
-use crate::keys::{KEY_LEN, StaticKeypair};
+use crate::keys::{self, KEY_LEN, StaticKeypair};
 use crate::proto::{Envelope, Hello, envelope::Body};
 use crate::{Error, Result, SUITE};
 
 /// Noise prologue for sessions; bump on breaking changes.
-pub const SESSION_PROLOGUE: &[u8] = b"pairline-session-v2";
+pub const SESSION_PROLOGUE: &[u8] = b"pairline-session-v3";
+
+/// Length of the session number in message 1, big-endian.
+const NUMBER_LEN: usize = 8;
+/// Length of the proof that follows it.
+const PROOF_LEN: usize = 32;
+/// Highest session number: what fits a signed 64-bit database column.
+pub const MAX_SESSION_NUMBER: u64 = i64::MAX as u64;
+
+/// What the proof in message 1 covers. The initiator's key is part of it, so
+/// that its proof can't be sent back to it as someone else's.
+fn proof_label(initiator: &[u8; KEY_LEN], number: u64, kem_public: &[u8]) -> Vec<u8> {
+    [
+        &b"pairline-session-v3 start"[..],
+        initiator,
+        &number.to_be_bytes(),
+        kem_public,
+    ]
+    .concat()
+}
 
 /// Noise authentication tag length.
 const TAG_LEN: usize = 16;
@@ -80,19 +107,34 @@ pub struct SessionInitiator {
 
 impl SessionInitiator {
     /// Begin a session with a paired peer; returns message 1 to send.
+    ///
+    /// `number` must be higher than for any session started with this peer
+    /// since they paired, whether or not it came about: store it first. The
+    /// first is 1.
     pub fn start(
         identity: &StaticKeypair,
         peer_static: &[u8; KEY_LEN],
         pair_secret: &[u8; 32],
+        number: u64,
         hello: &Hello,
     ) -> Result<(Self, Vec<u8>)> {
+        if number == 0 || number > MAX_SESSION_NUMBER {
+            return Err(Error::State("session number out of range"));
+        }
         let mut hs = snow::Builder::new(pattern()?)
             .local_private_key(identity.private_bytes())?
             .remote_public_key(peer_static)?
             .prologue(SESSION_PROLOGUE)?
             .build_initiator()?;
         let kem = EphemeralKem::generate()?;
-        let payload = [kem.public(), &hello.encode_to_vec()].concat();
+        let proof = keys::derive(pair_secret, &proof_label(&identity.public, number, kem.public()));
+        let payload = [
+            kem.public(),
+            &number.to_be_bytes(),
+            proof.as_ref(),
+            &hello.encode_to_vec(),
+        ]
+        .concat();
         let mut out = vec![0u8; MAX_NOISE_MSG];
         let n = hs.write_message(&payload, &mut out)?;
         out.truncate(n);
@@ -123,14 +165,20 @@ pub struct Accepted {
 
 /// Accept an incoming session.
 ///
-/// `lookup` maps the initiator's static key to its pair secret. Unknown keys
-/// return [`Error::UnknownPeer`]; the caller should close the socket without
-/// replying.
+/// `lookup` maps the initiator's static key to its pair secret. `is_new` gets
+/// that key and the session number: if it is higher than the last one stored
+/// for this peer, it stores it and returns true, in one step. Pairing again
+/// sets the stored one back to 0.
+///
+/// After any error the caller should close the socket without replying, so
+/// that a stranger, a peer with another secret ([`Error::UnknownPeer`]) and a
+/// repeat ([`Error::Replayed`]) all look the same from outside.
 pub fn respond(
     identity: &StaticKeypair,
     msg1: &[u8],
     hello: &Hello,
     lookup: impl FnOnce(&[u8; KEY_LEN]) -> Option<Zeroizing<[u8; 32]>>,
+    is_new: impl FnOnce(&[u8; KEY_LEN], u64) -> bool,
 ) -> Result<Accepted> {
     let mut hs = snow::Builder::new(pattern()?)
         .local_private_key(identity.private_bytes())?
@@ -140,8 +188,21 @@ pub fn respond(
     let n = hs.read_message(msg1, &mut buf)?;
     let peer_static = remote_static(&hs)?;
     let pair_secret = lookup(&peer_static).ok_or(Error::UnknownPeer)?;
-    let (kem_public, peer_hello) = hybrid::split(&buf[..n], hybrid::PUBLIC_KEY_LEN)?;
+    let (kem_public, rest) = hybrid::split(&buf[..n], hybrid::PUBLIC_KEY_LEN)?;
+    let (number, rest) = rest
+        .split_first_chunk::<NUMBER_LEN>()
+        .ok_or(Error::Malformed("session number missing"))?;
+    let (proof, peer_hello) = rest
+        .split_first_chunk::<PROOF_LEN>()
+        .ok_or(Error::Malformed("proof missing"))?;
+    let number = u64::from_be_bytes(*number);
+    if !keys::is_derived(&pair_secret, &proof_label(&peer_static, number, kem_public), proof) {
+        return Err(Error::UnknownPeer);
+    }
     let peer_hello = Hello::decode(peer_hello)?;
+    if number == 0 || number > MAX_SESSION_NUMBER || !is_new(&peer_static, number) {
+        return Err(Error::Replayed);
+    }
     let (mut reply, psk) = hybrid::respond(Purpose::Session, &pair_secret, kem_public)?;
     hs.set_psk(2, psk.as_ref())?;
 
@@ -299,10 +360,14 @@ mod tests {
         let a = StaticKeypair::generate().unwrap();
         let b = StaticKeypair::generate().unwrap();
         let secret = [42u8; 32];
-        let (init, m1) = SessionInitiator::start(&a, &b.public, &secret, &hello("A")).unwrap();
-        let acc = respond(&b, &m1, &hello("B"), |k| {
-            (k == &a.public).then(|| Zeroizing::new(secret))
-        })
+        let (init, m1) = SessionInitiator::start(&a, &b.public, &secret, 7, &hello("A")).unwrap();
+        let acc = respond(
+            &b,
+            &m1,
+            &hello("B"),
+            |k| (k == &a.public).then(|| Zeroizing::new(secret)),
+            |k, number| k == &a.public && number == 7,
+        )
         .unwrap();
         assert_eq!(acc.peer_hello.display_name, "A");
         let (sa, hb) = init.read_reply(&acc.reply).unwrap();
@@ -345,8 +410,8 @@ mod tests {
     fn unknown_peer_is_rejected() {
         let a = StaticKeypair::generate().unwrap();
         let b = StaticKeypair::generate().unwrap();
-        let (_init, m1) = SessionInitiator::start(&a, &b.public, &[1u8; 32], &hello("A")).unwrap();
-        let err = respond(&b, &m1, &hello("B"), |_| None).err().unwrap();
+        let (_init, m1) = SessionInitiator::start(&a, &b.public, &[1u8; 32], 1, &hello("A")).unwrap();
+        let err = respond(&b, &m1, &hello("B"), |_| None, never).err().unwrap();
         assert!(matches!(err, Error::UnknownPeer));
     }
 
@@ -354,9 +419,86 @@ mod tests {
     fn wrong_pair_secret_fails() {
         let a = StaticKeypair::generate().unwrap();
         let b = StaticKeypair::generate().unwrap();
-        let (init, m1) = SessionInitiator::start(&a, &b.public, &[1u8; 32], &hello("A")).unwrap();
-        let acc = respond(&b, &m1, &hello("B"), |_| Some(Zeroizing::new([2u8; 32]))).unwrap();
-        assert!(init.read_reply(&acc.reply).is_err());
+        let (_init, m1) = SessionInitiator::start(&a, &b.public, &[1u8; 32], 1, &hello("A")).unwrap();
+        // No reply, and the number isn't stored: it could lock the real peer out.
+        let result = respond(&b, &m1, &hello("B"), |_| Some(Zeroizing::new([2u8; 32])), never);
+        assert!(matches!(result, Err(Error::UnknownPeer)));
+    }
+
+    /// For handshakes that must fail before the number counts.
+    fn never(_: &[u8; KEY_LEN], _: u64) -> bool {
+        panic!("the session number was used");
+    }
+
+    fn always(_: &[u8; KEY_LEN], _: u64) -> bool {
+        true
+    }
+
+    #[test]
+    fn repeated_and_older_first_messages_get_no_reply() {
+        let a = StaticKeypair::generate().unwrap();
+        let b = StaticKeypair::generate().unwrap();
+        let start = |number| {
+            SessionInitiator::start(&a, &b.public, &SECRET, number, &hello("A"))
+                .unwrap()
+                .1
+        };
+        let mut last = 0;
+        let mut receive = |m1: &[u8]| {
+            respond(&b, m1, &hello("B"), secret, |_, number| {
+                let new = number > last;
+                last = last.max(number);
+                new
+            })
+        };
+        let (first, second, late) = (start(1), start(2), start(3));
+        assert!(receive(&first).is_ok());
+        assert!(matches!(receive(&first), Err(Error::Replayed)));
+        assert!(receive(&start(MAX_SESSION_NUMBER / 2)).is_ok());
+        // Neither did these arrive before, but they are older.
+        assert!(matches!(receive(&second), Err(Error::Replayed)));
+        assert!(matches!(receive(&late), Err(Error::Replayed)));
+        assert!(SessionInitiator::start(&a, &b.public, &SECRET, 0, &hello("A")).is_err());
+        assert!(SessionInitiator::start(&a, &b.public, &SECRET, u64::MAX, &hello("A")).is_err());
+    }
+
+    /// Someone with only a phone's private key can read what is sent to it,
+    /// the proof included, but not use it under another number or key.
+    #[test]
+    fn proofs_cannot_be_reused() {
+        let a = StaticKeypair::generate().unwrap();
+        let b = StaticKeypair::generate().unwrap();
+        let kem = EphemeralKem::generate().unwrap();
+        let payload = |number: u64, proof: &[u8; 32]| {
+            [kem.public(), &number.to_be_bytes(), proof, &hello("A").encode_to_vec()].concat()
+        };
+        let proof = keys::derive(&SECRET, &proof_label(&a.public, 5, kem.public()));
+        let good = message_1(&a, &b, SESSION_PROLOGUE, &payload(5, &proof));
+        assert!(respond(&b, &good, &hello("B"), secret, always).is_ok());
+        let renumbered = message_1(&a, &b, SESSION_PROLOGUE, &payload(6, &proof));
+        assert!(matches!(
+            respond(&b, &renumbered, &hello("B"), secret, never),
+            Err(Error::UnknownPeer)
+        ));
+        // Sent back to its maker by whoever holds the other phone's key.
+        let reflected = message_1(&b, &a, SESSION_PROLOGUE, &payload(5, &proof));
+        assert!(matches!(
+            respond(&a, &reflected, &hello("A"), secret, never),
+            Err(Error::UnknownPeer)
+        ));
+    }
+
+    /// Expected value computed with Python's `hashlib.blake2s`.
+    #[test]
+    fn proof_matches_independent_implementation() {
+        let label = proof_label(&[1; 32], 258, &[2; hybrid::PUBLIC_KEY_LEN]);
+        let proof = keys::derive(&[5; 32], &label);
+        assert_eq!(
+            keys::hex(&*proof),
+            "0e381688a794a2141c315e149eb6e9d599688602f07ac517e5f2aacc88c680d1"
+        );
+        assert!(keys::is_derived(&[5; 32], &label, &proof));
+        assert!(!keys::is_derived(&[6; 32], &label, &proof));
     }
 
     const SECRET: [u8; 32] = [42; 32];
@@ -387,9 +529,9 @@ mod tests {
         let a = StaticKeypair::generate().unwrap();
         let b = StaticKeypair::generate().unwrap();
         let h = hello("A");
-        let (_, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &h).unwrap();
-        assert_eq!(m1.len(), 96 + 1568 + h.encoded_len());
-        let acc = respond(&b, &m1, &h, secret).unwrap();
+        let (_, m1) = SessionInitiator::start(&a, &b.public, &SECRET, 1, &h).unwrap();
+        assert_eq!(m1.len(), 96 + 1568 + 8 + 32 + h.encoded_len());
+        let acc = respond(&b, &m1, &h, secret, always).unwrap();
         assert_eq!(acc.reply.len(), 1568 + 48 + h.encoded_len());
     }
 
@@ -399,15 +541,15 @@ mod tests {
         let b = StaticKeypair::generate().unwrap();
         // First and last byte of the ciphertext, then of message 2.
         for at in [0, 1567, 1568, usize::MAX] {
-            let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &hello("A")).unwrap();
-            let mut reply = respond(&b, &m1, &hello("B"), secret).unwrap().reply;
+            let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, 1, &hello("A")).unwrap();
+            let mut reply = respond(&b, &m1, &hello("B"), secret, always).unwrap().reply;
             let at = at.min(reply.len() - 1);
             reply[at] ^= 1;
             assert!(init.read_reply(&reply).is_err(), "byte {at}");
         }
         for len in [0, 1567, 1568] {
-            let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &hello("A")).unwrap();
-            let reply = respond(&b, &m1, &hello("B"), secret).unwrap().reply;
+            let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, 1, &hello("A")).unwrap();
+            let reply = respond(&b, &m1, &hello("B"), secret, always).unwrap().reply;
             assert!(init.read_reply(&reply[..len]).is_err(), "length {len}");
         }
     }
@@ -416,8 +558,8 @@ mod tests {
     fn ciphertext_from_another_handshake_is_rejected() {
         let a = StaticKeypair::generate().unwrap();
         let b = StaticKeypair::generate().unwrap();
-        let reply = |m1: &[u8]| respond(&b, m1, &hello("B"), secret).unwrap().reply;
-        let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &hello("A")).unwrap();
+        let reply = |m1: &[u8]| respond(&b, m1, &hello("B"), secret, always).unwrap().reply;
+        let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, 1, &hello("A")).unwrap();
         let mut mixed = reply(&m1);
         mixed[..1568].copy_from_slice(&reply(&m1)[..1568]);
         assert!(init.read_reply(&mixed).is_err());
@@ -428,19 +570,37 @@ mod tests {
         let a = StaticKeypair::generate().unwrap();
         let b = StaticKeypair::generate().unwrap();
         let plain_hello = hello("A").encode_to_vec();
-        for payload in [plain_hello, vec![], vec![1; 1567], vec![0xff; 1568]] {
+        for payload in [
+            plain_hello,
+            vec![],
+            vec![1; 1567],
+            vec![1; 1568],
+            vec![1; 1568 + 8 + 31],
+        ] {
             let m1 = message_1(&a, &b, SESSION_PROLOGUE, &payload);
-            let err = respond(&b, &m1, &hello("B"), secret).err().unwrap();
+            let err = respond(&b, &m1, &hello("B"), secret, never).err().unwrap();
             assert!(matches!(err, Error::Malformed(_)), "{err}");
         }
+        // A key that is no valid ML-KEM key, from a peer that knows the secret.
+        let bad = [0xff; hybrid::PUBLIC_KEY_LEN];
+        let proof = keys::derive(&SECRET, &proof_label(&a.public, 1, &bad));
+        let payload = [&bad[..], &1u64.to_be_bytes(), proof.as_ref()].concat();
+        let m1 = message_1(&a, &b, SESSION_PROLOGUE, &payload);
+        let err = respond(&b, &m1, &hello("B"), secret, always).err().unwrap();
+        assert!(matches!(err, Error::Malformed(_)), "{err}");
     }
 
     #[test]
-    fn version_1_peer_is_rejected() {
+    fn peers_of_older_versions_are_rejected() {
         let a = StaticKeypair::generate().unwrap();
         let b = StaticKeypair::generate().unwrap();
-        let m1 = message_1(&a, &b, b"pairline-session-v1", &hello("A").encode_to_vec());
-        assert!(matches!(respond(&b, &m1, &hello("B"), secret), Err(Error::Noise(_))));
+        for prologue in [&b"pairline-session-v1"[..], b"pairline-session-v2"] {
+            let m1 = message_1(&a, &b, prologue, &hello("A").encode_to_vec());
+            assert!(matches!(
+                respond(&b, &m1, &hello("B"), secret, never),
+                Err(Error::Noise(_))
+            ));
+        }
     }
 
     /// The ML-KEM secret has to matter: a responder that knows the pair
@@ -449,7 +609,7 @@ mod tests {
     fn reply_without_the_kem_secret_is_rejected() {
         let a = StaticKeypair::generate().unwrap();
         let b = StaticKeypair::generate().unwrap();
-        let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, &hello("A")).unwrap();
+        let (init, m1) = SessionInitiator::start(&a, &b.public, &SECRET, 1, &hello("A")).unwrap();
         let mut hs = snow::Builder::new(pattern().unwrap())
             .local_private_key(b.private_bytes())
             .unwrap()

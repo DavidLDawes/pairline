@@ -515,6 +515,11 @@ impl PairingJoiner {
 pub trait PeerStore: Send + Sync {
     /// The stored pair secret for `peer_static`, or null if not paired.
     fn pair_secret(&self, peer_static: Vec<u8>) -> Option<Vec<u8>>;
+
+    /// The peer opens its session `number`. If that is higher than the last
+    /// one stored for it, store it and return true, in one step; otherwise
+    /// return false, and it gets no answer. Pairing starts again from 0.
+    fn is_new_session(&self, peer_static: Vec<u8>, number: i64) -> bool;
 }
 
 /// An incoming message, decoded.
@@ -630,14 +635,23 @@ pub struct SessionInitiator {
 
 #[uniffi::export]
 impl SessionInitiator {
+    /// `number` must be higher than for any session started with this peer
+    /// since pairing: raise the stored one first. The first is 1.
     #[uniffi::constructor]
-    pub fn new(identity: Identity, peer_static: Vec<u8>, pair_secret: Vec<u8>, hello: PeerHello) -> R<Arc<Self>> {
+    pub fn new(
+        identity: Identity,
+        peer_static: Vec<u8>,
+        pair_secret: Vec<u8>,
+        number: i64,
+        hello: PeerHello,
+    ) -> R<Arc<Self>> {
         let pair_secret = Zeroizing::new(pair_secret);
         let secret = Zeroizing::new(key32(&pair_secret, "pair secret")?);
         let (init, m1) = session::SessionInitiator::start(
             &identity.into_keypair()?,
             &key32(&peer_static, "peer key")?,
             &secret,
+            number.try_into().map_err(|_| state("session number out of range"))?,
             &(&hello).into(),
         )?;
         Ok(Arc::new(Self {
@@ -678,13 +692,17 @@ pub fn accept_session(
     hello: PeerHello,
     peers: Arc<dyn PeerStore>,
 ) -> R<AcceptedSession> {
-    let accepted = session::respond(&identity.into_keypair()?, &message, &(&hello).into(), |pk| {
+    let lookup = |pk: &[u8; 32]| {
         peers
             .pair_secret(pk.to_vec())
             .map(Zeroizing::new)
             .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
             .map(Zeroizing::new)
-    })?;
+    };
+    let is_new = |pk: &[u8; 32], number: u64| {
+        i64::try_from(number).is_ok_and(|number| peers.is_new_session(pk.to_vec(), number))
+    };
+    let accepted = session::respond(&identity.into_keypair()?, &message, &(&hello).into(), lookup, is_new)?;
     Ok(AcceptedSession {
         reply: accepted.reply,
         session: Arc::new(SecureSession::new(accepted.session, accepted.peer_hello.into())),
@@ -862,6 +880,10 @@ mod tests {
         fn pair_secret(&self, peer_static: Vec<u8>) -> Option<Vec<u8>> {
             (peer_static == self.0).then(|| self.1.clone())
         }
+
+        fn is_new_session(&self, _: Vec<u8>, number: i64) -> bool {
+            number == 1
+        }
     }
 
     fn hello(name: &str) -> PeerHello {
@@ -930,7 +952,7 @@ mod tests {
         let joiner_secret = joiner.read_decision(decision.message).unwrap().expect("accepted");
         assert_eq!(host_secret, joiner_secret);
 
-        let init = SessionInitiator::new(bob_again, ann_pub, joiner_secret, hello("Bob")).unwrap();
+        let init = SessionInitiator::new(bob_again, ann_pub, joiner_secret, 1, hello("Bob")).unwrap();
         let store = Arc::new(OnePeer(bob_pub, host_secret));
         let acc = accept_session(ann_again, init.first_message(), hello("Ann"), store).unwrap();
         let bob_session = init.read_reply(acc.reply).unwrap();

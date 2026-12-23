@@ -98,10 +98,10 @@ psk = BLAKE2s-256-keyed(old_psk, label || kem_secret || kem_public_key || kem_ci
 between the two. An attacker needs both `old_psk` and `kem_secret` to work out
 the result, and must still break X25519 to read anything.
 
-**Sessions** (`pairline-session-v2`, still `Noise_IKpsk2`):
+**Sessions** (now `pairline-session-v3`, still `Noise_IKpsk2`):
 
 ```
-initiator -> responder : Noise message 1, payload: ML-KEM public key + Hello
+initiator -> responder : Noise message 1, payload: ML-KEM public key + session number and proof + Hello
 responder -> initiator : ML-KEM ciphertext || Noise message 2
 ```
 
@@ -139,6 +139,9 @@ Sizes with a 40-byte `Hello`. The core's tests check the ML-KEM-1024 formula:
 In a prototype on a Windows PC, a full session handshake took under 1 ms for
 both sides together, at either size. Speed on phones and the effect on app size
 haven't been measured.
+
+Session v3 has since added 40 bytes to session message 1, for the session number
+and its proof.
 
 ### Key size: ML-KEM-1024
 

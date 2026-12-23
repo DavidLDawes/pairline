@@ -72,8 +72,17 @@ class HostPeer {
         val started = System.nanoTime()
         val paired = joinPairing(invite, device, confirm = { note("check code ${it.checkCode} after ${since(started)} ms"); true }) { peer ->
             File(dir, "peer").writeText("${peer.peerStatic.toHex()}\n${peer.pairSecret.toHex()}\n${peer.displayName}\n")
+            File(dir, "sessions").delete()
         }
         note(if (paired) "paired" else "declined")
+    }
+
+    /** The number for the next session with the phone, kept in a file between runs. */
+    private fun nextSession(): Long {
+        val file = File(dir, "sessions")
+        val next = (if (file.exists()) file.readText().trim().toLong() else 0) + 1
+        file.writeText("$next\n")
+        return next
     }
 
     /** Greet the phone and log what arrives until the connection ends. */
@@ -204,7 +213,7 @@ class HostPeer {
                 val started = System.nanoTime()
                 try {
                     val connection =
-                        PeerConnection.open(listOf(Endpoint(host, port.toInt())), device, keyHex.hexToBytes(), secretHex.hexToBytes())
+                        PeerConnection.open(listOf(Endpoint(host, port.toInt())), device, keyHex.hexToBytes(), secretHex.hexToBytes(), ::nextSession)
                     note("handshake done after ${since(started)} ms")
                     talk(connection)
                 } catch (e: IOException) {
@@ -226,6 +235,12 @@ class HostPeer {
         val secret = secretHex.hexToBytes()
         val store = object : PeerStore {
             override fun pairSecret(peerStatic: ByteArray) = if (peerStatic.contentEquals(peerKey)) secret.copyOf() else null
+
+            // Only for this run: the phone's numbers go on rising, so that is enough to talk to it.
+            private var last = 0L
+
+            @Synchronized
+            override fun isNewSession(peerStatic: ByteArray, number: Long) = (number > last).also { if (it) last = number }
         }
         val goFirst = lower(deviceId(own), deviceId(peerKey))
         note("peer $name; ${if (goFirst) "this computer" else "the phone"} has the lower ID and connects first")
@@ -271,7 +286,7 @@ class HostPeer {
                                 if (!goFirst) delay(5_000)
                                 if (connected) return@launch
                                 try {
-                                    talk(PeerConnection.open(endpoints, device, peerKey, secret.copyOf()))
+                                    talk(PeerConnection.open(endpoints, device, peerKey, secret.copyOf(), ::nextSession))
                                 } catch (e: IOException) {
                                     note("could not connect: ${e.message}")
                                 }

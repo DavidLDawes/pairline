@@ -50,6 +50,8 @@ class LoopbackTest {
     private class Phone(name: String) : PeerStore {
         private val identity = generateIdentity()
         private val secrets = ConcurrentHashMap<String, ByteArray>()
+        private val lastOut = ConcurrentHashMap<String, Long>()
+        private val lastIn = ConcurrentHashMap<String, Long>()
         val publicKey: ByteArray = identity.publicKey
         val device = LocalDevice(PeerHello(name, "test", 1u), ::load)
 
@@ -57,6 +59,8 @@ class LoopbackTest {
 
         fun save(peer: NewPeer) {
             secrets[key(peer.peerStatic)] = peer.pairSecret.copyOf()
+            lastOut.remove(key(peer.peerStatic))
+            lastIn.remove(key(peer.peerStatic))
         }
 
         fun forget(peerStatic: ByteArray) {
@@ -64,6 +68,17 @@ class LoopbackTest {
         }
 
         override fun pairSecret(peerStatic: ByteArray): ByteArray? = secrets[key(peerStatic)]
+
+        fun nextSession(peerStatic: ByteArray): Long = lastOut.merge(key(peerStatic), 1, Long::plus)!!
+
+        override fun isNewSession(peerStatic: ByteArray, number: Long): Boolean {
+            var new = false
+            lastIn.compute(key(peerStatic)) { _, last ->
+                new = number > (last ?: 0)
+                if (new) number else last
+            }
+            return new
+        }
 
         val isPaired get() = secrets.isNotEmpty()
 
@@ -103,7 +118,9 @@ class LoopbackTest {
     }
 
     private suspend fun connectBobToAnn(endpoint: Endpoint) =
-        PeerConnection.open(endpoint, bob.device, ann.publicKey, bob.pairSecret(ann.publicKey)!!)
+        PeerConnection.open(
+            endpoint, bob.device, ann.publicKey, bob.pairSecret(ann.publicKey)!!, { bob.nextSession(ann.publicKey) },
+        )
 
     @Test
     fun pairThenChatBothWays() = test {
@@ -335,7 +352,7 @@ class LoopbackTest {
         val accepted = Channel<PeerConnection>(Channel.UNLIMITED)
         val listening = launch { SessionListener(ann.device, ann).run(server) { accepted.trySend(it) } }
         try {
-            PeerConnection.open(server.endpoint(), bob.device, ann.publicKey, ByteArray(32))
+            PeerConnection.open(server.endpoint(), bob.device, ann.publicKey, ByteArray(32), { 1 })
             fail("stranger connected")
         } catch (_: IOException) {
         }
@@ -344,17 +361,30 @@ class LoopbackTest {
     }
 
     @Test
-    fun replayedFirstMessageNeverCountsAsConnected() = test {
+    fun repeatedFirstMessageGetsNoAnswer() = test {
         pair(accept = true)
         val server = server()
         val accepted = Channel<PeerConnection>(Channel.UNLIMITED)
         val listening = launch { SessionListener(ann.device, ann).run(server) { accepted.trySend(it) } }
 
-        val recorded = bob.device.withIdentity {
-            SessionInitiator(it, ann.publicKey, bob.pairSecret(ann.publicKey)!!, bob.device.hello)
+        suspend fun firstMessage() = bob.device.withIdentity {
+            SessionInitiator(
+                it, ann.publicKey, bob.pairSecret(ann.publicKey)!!, bob.nextSession(ann.publicKey), bob.device.hello,
+            )
         }.firstMessage()
-        // The attacker replays message 1 and gets a reply, but can only guess
-        // at a transport message.
+        suspend fun assertNoAnswer(message: ByteArray) {
+            val connection = FramedConnection.connect(server.endpoint())
+            connection.send(message)
+            try {
+                connection.receive()
+                fail("a repeated message 1 was answered")
+            } catch (_: IOException) {
+            }
+        }
+        val older = firstMessage()
+        val recorded = firstMessage()
+        // The attacker kept message 1 from arriving, so it is new to Ann and
+        // gets a reply, but the attacker can only guess at a transport message.
         val attacker = FramedConnection.connect(server.endpoint())
         attacker.send(recorded)
         attacker.receive()
@@ -366,22 +396,32 @@ class LoopbackTest {
         } catch (_: IOException) {
         }
         assertNull(accepted.tryReceive().getOrNull())
+        assertNoAnswer(recorded)
+        assertNoAnswer(older)
 
         // The real peer still gets in.
+        connectBobToAnn(server.endpoint()).close()
+        accepted.receive().close()
+        assertNoAnswer(recorded)
+
+        // Pairing again starts the numbers over; what was recorded before stays useless.
+        val beforePairing = firstMessage()
+        pair(accept = true)
+        assertNoAnswer(beforePairing)
         connectBobToAnn(server.endpoint()).close()
         accepted.receive().close()
         listening.cancelAndJoin()
     }
 
     @Test
-    fun wrongPairSecretFailsAtTheInitiator() = test {
+    fun wrongPairSecretGetsNoAnswer() = test {
         pair(accept = true)
         val server = server()
         val listening = launch { SessionListener(ann.device, ann).run(server) { it.close() } }
         try {
-            PeerConnection.open(server.endpoint(), bob.device, ann.publicKey, ByteArray(32))
+            PeerConnection.open(server.endpoint(), bob.device, ann.publicKey, ByteArray(32), { 1 })
             fail("connected with the wrong secret")
-        } catch (_: CoreException) {
+        } catch (_: IOException) {
         }
         listening.cancelAndJoin()
     }
@@ -475,6 +515,7 @@ class LoopbackTest {
         }
         PeerConnection.open(
             listOf(impostor.endpoint(), server.endpoint()), bob.device, ann.publicKey, bob.pairSecret(ann.publicKey)!!,
+            { bob.nextSession(ann.publicKey) },
         ).close()
         answering.join() // It was tried first.
         impostor.close()

@@ -38,6 +38,10 @@ internal class PeerEntity(
     @ColumnInfo(name = "allow_files_in", defaultValue = "1") val allowFilesIn: Boolean = true,
     /** The other phone last said it takes no files from this one; added in version 7. */
     @ColumnInfo(name = "refuses_files", defaultValue = "0") val refusesFiles: Boolean = false,
+    /** The number of the last session this phone started with this peer since pairing; added in version 8. */
+    @ColumnInfo(name = "last_session_out", defaultValue = "0") val lastSessionOut: Long = 0,
+    /** The highest session number this peer has used since pairing; added in version 8. */
+    @ColumnInfo(name = "last_session_in", defaultValue = "0") val lastSessionIn: Long = 0,
 )
 
 /**
@@ -113,7 +117,8 @@ internal interface PairlineDao {
     @Query(
         "INSERT INTO peers (public_key, pair_secret, display_name) VALUES (:publicKey, :pairSecret, :displayName) " +
             "ON CONFLICT (public_key) DO UPDATE SET pair_secret = excluded.pair_secret, " +
-            "display_name = excluded.display_name, unpaired = 0, refuses_files = 0",
+            "display_name = excluded.display_name, unpaired = 0, refuses_files = 0, " +
+            "last_session_out = 0, last_session_in = 0",
     )
     suspend fun savePeer(publicKey: ByteArray, pairSecret: ByteArray, displayName: String)
 
@@ -138,6 +143,26 @@ internal interface PairlineDao {
 
     @Query("SELECT pair_secret FROM peers WHERE public_key = :publicKey AND unpaired = 0")
     suspend fun pairSecret(publicKey: ByteArray): ByteArray?
+
+    @Query("UPDATE peers SET last_session_out = last_session_out + 1 WHERE public_key = :peer AND unpaired = 0")
+    suspend fun raiseSessionOut(peer: ByteArray)
+
+    @Query("SELECT last_session_out FROM peers WHERE public_key = :peer AND unpaired = 0")
+    suspend fun lastSessionOut(peer: ByteArray): Long?
+
+    /** The number for a new session with [peer], never given out before; null if not paired. */
+    @Transaction
+    suspend fun nextSession(peer: ByteArray): Long? {
+        raiseSessionOut(peer)
+        return lastSessionOut(peer)
+    }
+
+    /** Compares and stores in one statement: of two connections with one number, only one gets 1. */
+    @Query(
+        "UPDATE peers SET last_session_in = :number " +
+            "WHERE public_key = :peer AND unpaired = 0 AND last_session_in < :number",
+    )
+    suspend fun useSessionIn(peer: ByteArray, number: Long): Int
 
     @Query("UPDATE peers SET nickname = :nickname WHERE public_key = :peer")
     suspend fun setNickname(peer: ByteArray, nickname: String?)
@@ -349,7 +374,7 @@ object FileState {
 
 @Database(
     entities = [PeerEntity::class, MessageEntity::class],
-    version = 7,
+    version = 8,
     autoMigrations = [
         AutoMigration(from = 1, to = 2, spec = MarkExistingRead::class),
         AutoMigration(from = 2, to = 3),
@@ -357,6 +382,7 @@ object FileState {
         AutoMigration(from = 4, to = 5),
         AutoMigration(from = 5, to = 6),
         AutoMigration(from = 6, to = 7),
+        AutoMigration(from = 7, to = 8),
     ],
 )
 internal abstract class PairlineDatabase : RoomDatabase() {
