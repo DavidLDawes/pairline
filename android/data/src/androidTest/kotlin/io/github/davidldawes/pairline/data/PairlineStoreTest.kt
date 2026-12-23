@@ -105,6 +105,41 @@ class PairlineStoreTest {
     }
 
     @Test
+    fun sessionNumbersOnlyRise() = runBlocking {
+        assertNull(store.nextSession(ann))
+        assertFalse(store.isNewSession(ann, 1))
+        store.savePeer(ann, secret, "Ann")
+        store.savePeer(bob, secret, "Bob")
+        assertEquals(1L, store.nextSession(ann))
+        assertTrue(store.isNewSession(ann, 5))
+        reopen()
+        assertEquals(2L, store.nextSession(ann))
+        assertFalse(store.isNewSession(ann, 5))
+        assertFalse(store.isNewSession(ann, 4))
+        assertTrue(store.isNewSession(ann, 6))
+        // Each peer has its own.
+        assertEquals(1L, store.nextSession(bob))
+        assertTrue(store.isNewSession(bob, 1))
+
+        store.markUnpaired(ann)
+        assertNull(store.nextSession(ann))
+        assertFalse(store.isNewSession(ann, 7))
+        // Pairing again starts over.
+        store.savePeer(ann, secret, "Ann")
+        assertEquals(1L, store.nextSession(ann))
+        assertTrue(store.isNewSession(ann, 1))
+    }
+
+    @Test
+    fun oneSessionNumberIsUsedOnce() = runBlocking {
+        store.savePeer(ann, secret, "Ann")
+        val wins = java.util.concurrent.atomic.AtomicInteger()
+        val threads = List(8) { thread { if (store.isNewSession(ann, 1)) wins.incrementAndGet() } }
+        threads.forEach { it.join() }
+        assertEquals(1, wins.get())
+    }
+
+    @Test
     fun renamingUnpairingAndDeleting() = runBlocking {
         store.savePeer(ann, secret, "Ann")
         store.savePeer(bob, secret, "Bob")

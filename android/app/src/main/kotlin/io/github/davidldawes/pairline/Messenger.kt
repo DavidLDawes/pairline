@@ -469,7 +469,10 @@ class Messenger private constructor(private val application: Application) {
             val publicKey = key.hexToBytes()
             val secret = store.findPairSecret(publicKey) ?: throw IOException("this phone is no longer paired")
             try {
-                attach(PeerConnection.open(endpoints, device, publicKey, secret, networks))
+                val nextNumber = suspend {
+                    store.nextSession(publicKey) ?: throw IOException("this phone is no longer paired")
+                }
+                attach(PeerConnection.open(endpoints, device, publicKey, secret, nextNumber, networks))
             } finally {
                 secret.fill(0)
             }

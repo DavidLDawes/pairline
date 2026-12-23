@@ -33,16 +33,22 @@ fn pair_then_reconnect_and_chat() {
         let mut to_ann = Pipe::new(chunk);
         let mut to_bob = Pipe::new(chunk);
         let bob_secret = paired.joiner_secret.clone();
-        let (init, m1) = SessionInitiator::start(&bob, &ann.public, &bob_secret, &hello("Bob")).unwrap();
+        let (init, m1) = SessionInitiator::start(&bob, &ann.public, &bob_secret, 1, &hello("Bob")).unwrap();
         to_ann.send(&m1).unwrap();
 
         let ann_peers = [(bob.public, paired.host_secret.clone())];
-        let accepted = respond(&ann, &to_ann.recv().unwrap(), &hello("Ann"), |k| {
-            ann_peers
-                .iter()
-                .find(|(pk, _)| pk == k)
-                .map(|(_, s)| Zeroizing::new(**s))
-        })
+        let accepted = respond(
+            &ann,
+            &to_ann.recv().unwrap(),
+            &hello("Ann"),
+            |k| {
+                ann_peers
+                    .iter()
+                    .find(|(pk, _)| pk == k)
+                    .map(|(_, s)| Zeroizing::new(**s))
+            },
+            |k, number| k == &bob.public && number == 1,
+        )
         .unwrap();
         to_bob.send(&accepted.reply).unwrap();
         let (mut bob_session, ann_hello) = init.read_reply(&to_bob.recv().unwrap()).unwrap();
@@ -67,13 +73,19 @@ fn stranger_cannot_open_a_session() {
     let paired = pair_in_memory(&ann, &bob, 64).unwrap();
 
     // Eve knows Ann's public key but was never paired.
-    let (_init, m1) = SessionInitiator::start(&eve, &ann.public, &[0u8; 32], &hello("Eve")).unwrap();
+    let (_init, m1) = SessionInitiator::start(&eve, &ann.public, &[0u8; 32], 1, &hello("Eve")).unwrap();
     let ann_peers = [(bob.public, paired.host_secret.clone())];
-    let result = respond(&ann, &m1, &hello("Ann"), |k| {
-        ann_peers
-            .iter()
-            .find(|(pk, _)| pk == k)
-            .map(|(_, s)| Zeroizing::new(**s))
-    });
+    let result = respond(
+        &ann,
+        &m1,
+        &hello("Ann"),
+        |k| {
+            ann_peers
+                .iter()
+                .find(|(pk, _)| pk == k)
+                .map(|(_, s)| Zeroizing::new(**s))
+        },
+        |_, _| panic!("a stranger got as far as the session number"),
+    );
     assert!(result.is_err());
 }

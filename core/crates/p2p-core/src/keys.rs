@@ -91,6 +91,13 @@ pub fn derive(key: &[u8], label: &[u8]) -> Zeroizing<[u8; 32]> {
     out
 }
 
+/// Whether `value` is [`derive`]'s for `key` and `label`, in constant time.
+pub(crate) fn is_derived(key: &[u8; 32], label: &[u8], value: &[u8; 32]) -> bool {
+    let mut mac = <Blake2sMac256 as KeyInit>::new_from_slice(key).expect("BLAKE2s accepts 32-byte keys");
+    Mac::update(&mut mac, label);
+    mac.verify_slice(value).is_ok()
+}
+
 /// Fill a buffer from the OS random number generator.
 pub fn random_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
     let mut out = Zeroizing::new([0u8; N]);

@@ -107,6 +107,23 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
         null
     }
 
+    /**
+     * The number for the next session this phone starts with [publicKey],
+     * stored before it is returned; null if not paired.
+     */
+    suspend fun nextSession(publicKey: ByteArray): Long? = run { it.nextSession(publicKey) }
+
+    private suspend fun useSessionIn(publicKey: ByteArray, number: Long): Boolean =
+        run { it.useSessionIn(publicKey, number) > 0 }
+
+    /** Called by the Rust core like [pairSecret]. If the number can't be stored, the peer gets no answer. */
+    override fun isNewSession(peerStatic: ByteArray, number: Long): Boolean = try {
+        runBlocking { useSessionIn(peerStatic, number) }
+    } catch (e: IOException) {
+        Log.w("PairlineStore", "could not store a session number", e)
+        false
+    }
+
     /** Every paired device, newest conversation first. */
     fun conversations(): Flow<List<Conversation>> = query { dao ->
         dao.conversations().map { rows ->

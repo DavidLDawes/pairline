@@ -1,7 +1,7 @@
 # Pairline protocol
 
-Pairing is version 4 (`pairline-pair-v4`); sessions are version 2
-(`pairline-session-v2`).
+Pairing is version 4 (`pairline-pair-v4`); sessions are version 3
+(`pairline-session-v3`).
 
 This is the wire protocol as implemented in `core/crates/p2p-core`. Any
 change to bytes on the wire must update this file in the same pull request.
@@ -37,7 +37,7 @@ hybrid_psk(label, base) = keyed BLAKE2s-256, with key = base and
 | Handshake | `label` (ASCII) | `base` |
 | --- | --- | --- |
 | Pairing | `pairline-pair-v4 psk` | `k` from the invite |
-| Session | `pairline-session-v2 psk` | `pair_secret` |
+| Session | `pairline-session-v3 psk` | `pair_secret` |
 
 - The responder rejects a public key of the wrong length or with coefficients
   that aren't reduced (the FIPS 203 check).
@@ -50,7 +50,7 @@ encapsulation randomness 32 bytes of `07`, and `base` 32 bytes of `05`:
 
 ```
 pairing: 4b4c24ea2193b955895b3e1c2cc0df6b6741a0d1554a4a343d1b24e21bc69112
-session: c4f65d3e3db31f070d74db54a3f935647deafe1c0292c1db2b72600001326288
+session: 3d82cdfd5f8cb15617e45b6236389ea29daf2ceb11a3f11fef6ad29764dd1dfd
 ```
 
 ## Pairing (QR path)
@@ -169,11 +169,12 @@ Each side stores: peer static key, `pair_secret`, peer display name.
 
 ## Sessions (paired peers)
 
-`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-session-v2`, PSK =
-`hybrid_psk("pairline-session-v2 psk", pair_secret)`.
+`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, prologue `pairline-session-v3`, PSK =
+`hybrid_psk("pairline-session-v3 psk", pair_secret)`.
 
 ```
-initiator -> responder : e, es, s, ss       payload: ML-KEM public key || initiator Hello
+initiator -> responder : e, es, s, ss       payload: ML-KEM public key || number || proof
+                                             || initiator Hello
 responder -> initiator : ML-KEM ciphertext, followed in the same frame by
                          e, ee, se, psk     payload: responder Hello
 ```
@@ -181,13 +182,39 @@ responder -> initiator : ML-KEM ciphertext, followed in the same frame by
 The ciphertext is outside the Noise message because the initiator needs it to
 compute the PSK before it can read that message.
 
-The responder reads message 1, looks up the initiator's static key in its
-paired-peer table, and only then sets the PSK. Unknown keys get no reply.
+`number` is the session number, a `u64` (big-endian) from 1 to 2^63 - 1, and
 
-Message 1 can be replayed. A responder treats the peer as connected only
-after the first valid transport message, and does not drop an existing
-session for that peer before then. So the initiator sends a `Ping` as soon as
-it has read message 2.
+```
+proof = derive(pair_secret, "pairline-session-v3 start" || initiator's static public key (32)
+                            || number (8) || ML-KEM public key (1568))
+```
+
+The responder reads message 1 and looks up the initiator's static key in its
+paired-peer table. It sends nothing and closes the connection if
+
+- the key is unknown,
+- the proof is wrong (compared in constant time), or
+- the number isn't higher than the highest it has accepted from this peer.
+
+Otherwise it stores the number, in the same step as the comparison, then sets
+the PSK and replies. Without this, anyone who had recorded a message 1 could
+send it again, and the reply would show which phone this is and that it is
+still paired with the one recorded.
+
+The initiator keeps its own count for each peer. It raises and stores it before
+every attempt, so numbers can be skipped but not used twice. Pairing again
+starts both counts from 0; the proof makes messages from the earlier pairing
+useless. If a phone loses its latest count (a power cut, for instance), its
+attempts are refused until the count has caught up.
+
+Message 1 can still be held back and delivered later by someone else, once. So
+a responder treats the peer as connected only after the first valid transport
+message, and does not drop an existing session for that peer before then. The
+initiator sends a `Ping` as soon as it has read message 2.
+
+**Test vector:** with `pair_secret` = 32 bytes `05`, static public key = 32
+bytes `01`, number 258 and ML-KEM public key = 1568 bytes `02`, `proof` is
+`0e381688a794a2141c315e149eb6e9d599688602f07ac517e5f2aacc88c680d1`.
 
 ## Discovery
 
@@ -363,7 +390,8 @@ History: pairing v2 moved `pair_secret` from a handshake-hash derivation into
 the host's `PairDecision`. Pairing v3 and session v2 added ML-KEM-1024 to the
 PSK. Pairing v4 added the nonces, the commitment, `PairReveal` and
 `PairConfirm`; before it, the check code came from the handshake hash alone and
-only the host's user was asked. Stored peers and pair secrets from pairing v2
+only the host's user was asked. Session v3 added the session number and its
+proof; before it, a repeated message 1 was answered. Stored peers and pair secrets from pairing v2
 on still work. File transfer
 added `FileOffer.sent_at_ms` and began using the file messages, without a
 prologue change: an older build ignores file messages, so a file offered to
