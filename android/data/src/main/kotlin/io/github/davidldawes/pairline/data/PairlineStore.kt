@@ -167,6 +167,9 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
     /** The other phone deleted the pairing: wipe its secret, keep the chat. Pairing again restores it. */
     suspend fun markUnpaired(peer: ByteArray) = run { it.markUnpaired(peer) }
 
+    /** Whether [peer] has a chat here, paired or not. */
+    suspend fun hasPeer(peer: ByteArray): Boolean = run { it.hasPeer(peer) }
+
     /**
      * Delete [peer], its secret and all its texts and files. Returns the IDs
      * of its files, whose stored bytes the caller deletes.

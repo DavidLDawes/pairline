@@ -134,6 +134,9 @@ internal interface PairlineDao {
     suspend fun setNickname(peer: ByteArray, nickname: String?)
 
     /** Keep the chat, but nothing that could connect. */
+    @Query("SELECT EXISTS (SELECT 1 FROM peers WHERE public_key = :peer)")
+    suspend fun hasPeer(peer: ByteArray): Boolean
+
     @Query("UPDATE peers SET unpaired = 1, pair_secret = zeroblob(32) WHERE public_key = :peer")
     suspend fun markUnpaired(peer: ByteArray)
 
