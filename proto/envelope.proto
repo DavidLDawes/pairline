@@ -24,6 +24,7 @@ message Envelope {
     Unpair unpair = 12;
     Close close = 13;
     PairDecision pair_decision = 14;
+    Preferences preferences = 15;
   }
 }
 
@@ -90,6 +91,12 @@ message Unpair {}
 
 message Close {
   string reason = 1;
+}
+
+// What the sender's user has chosen for this peer. Sent at the start of every
+// session and whenever it changes.
+message Preferences {
+  bool refuses_files = 1; // every FileOffer will be rejected
 }
 
 // Sent once by the pairing host, as the first transport message after the

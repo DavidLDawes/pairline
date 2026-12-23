@@ -17,7 +17,7 @@ Internet connections, calls and optional offline delivery come in later phases.
 > real phone). Chats have their own screens, with unread counts and delivery
 > marks, and files of any size can be sent, resuming after a dropped
 > connection; each paired phone has an auto-accept setting for files, off by
-> default. Where the Wi-Fi keeps phones apart, one phone can start a hotspot for
+> default, and one to turn files from it off altogether. Where the Wi-Fi keeps phones apart, one phone can start a hotspot for
 > the two (tested between emulators). Connections stay up with the app in the background, and new texts
 > and files raise notifications. Not ready for real use, and not
 > yet security-reviewed.

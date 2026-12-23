@@ -59,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -144,7 +145,13 @@ fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: Snackbar
             )
         },
         bottomBar = {
-            if (peer.unpaired) UnpairedNote(peer) else Composer(peer, model, attach = { pick.launch(arrayOf("*/*")) })
+            if (peer.unpaired) {
+                UnpairedNote(peer)
+            } else {
+                Composer(peer, model, attach = {
+                    if (peer.refusesFiles) model.filesRefusedBy(peer) else pick.launch(arrayOf("*/*"))
+                })
+            }
         },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
@@ -159,6 +166,7 @@ fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: Snackbar
             items(lines.asReversed(), key = { it.id }) { line ->
                 Bubble(
                     line,
+                    filesRefused = peer.refusesFiles,
                     decide = { it, accept -> model.decideFile(peer, it, accept) },
                     open = { if (!open(context, it)) model.noAppToOpen() },
                     save = {
@@ -182,6 +190,7 @@ fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: Snackbar
 @Composable
 private fun Bubble(
     line: ChatLine,
+    filesRefused: Boolean,
     decide: (ChatLine, Boolean) -> Unit,
     open: (ChatLine) -> Unit,
     save: (ChatLine) -> Unit,
@@ -198,7 +207,7 @@ private fun Bubble(
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             val file = line.file
-            if (file == null) Text(line.body) else FileDetails(line, file, decide, open, save, retry, delete)
+            if (file == null) Text(line.body) else FileDetails(line, file, filesRefused, decide, open, save, retry, delete)
             Text(shortTime(line.sentAtMs, withDate = true) + status(line), style = MaterialTheme.typography.labelSmall)
         }
     }
@@ -208,6 +217,7 @@ private fun Bubble(
 private fun FileDetails(
     line: ChatLine,
     file: FileLine,
+    filesRefused: Boolean,
     decide: (ChatLine, Boolean) -> Unit,
     open: (ChatLine) -> Unit,
     save: (ChatLine) -> Unit,
@@ -234,7 +244,7 @@ private fun FileDetails(
                 TextButton(onClick = { open(line) }) { Text("Open") }
                 TextButton(onClick = { save(line) }) { Text("Save") }
             }
-            if (canRetry(line, file)) TextButton(onClick = { retry(line) }) { Text("Retry") }
+            if (canRetry(line, file)) TextButton(onClick = { retry(line) }, enabled = !filesRefused) { Text("Retry") }
             TextButton(onClick = { delete(line) }) { Text("Delete") }
         }
     }
@@ -295,6 +305,7 @@ private fun status(line: ChatLine): String {
         file?.state == FileState.FAILED -> if (line.mine) " · Not sent: ${file.error}" else " · Failed: ${file.error}"
         file?.state == FileState.AWAITING -> " · Accept this file?"
         file?.state == FileState.DECLINED -> " · Declined"
+        file?.state == FileState.REFUSED -> " · Not received: ${file.error}"
         line.mine && line.delivered -> " · Delivered"
         file?.progress != null -> if (line.mine) " · Sending" else " · Receiving"
         line.mine -> " · Waiting"
@@ -337,7 +348,14 @@ private fun Composer(peer: PeerRow, model: Messenger, attach: () -> Unit) = Surf
         Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = attach) { Icon(Icons.Default.Add, contentDescription = "Send a file") }
+        IconButton(onClick = attach) {
+            // Still takes taps when files are off, to say why.
+            Icon(
+                Icons.Default.Add,
+                contentDescription = if (peer.refusesFiles) "Send a file: turned off by ${peer.name}" else "Send a file",
+                modifier = if (peer.refusesFiles) Modifier.alpha(DISABLED_ALPHA) else Modifier,
+            )
+        }
         OutlinedTextField(
             draft, { draft = it },
             modifier = Modifier.weight(1f),
@@ -349,6 +367,9 @@ private fun Composer(peer: PeerRow, model: Messenger, attach: () -> Unit) = Surf
         }
     }
 }
+
+/** How Material draws what is disabled. */
+private const val DISABLED_ALPHA = 0.38f
 
 /** In place of the message box once the other phone has unpaired. */
 @Composable
@@ -389,10 +410,11 @@ private fun ChatMenu(peer: PeerRow, state: UiState, model: Messenger) {
     }
 }
 
-/** Auto-accept and the connection items, for a phone still paired. */
+/** The settings and the connection items, for a phone still paired. */
 @Composable
 private fun ConnectionItems(peer: PeerRow, state: UiState, model: Messenger, close: () -> Unit, askAddress: () -> Unit) {
-    CheckItem("Auto-accept files", peer.autoAcceptFiles) { close(); model.setAutoAcceptFiles(peer, it) }
+    CheckItem("Allow file transfers in", peer.allowFilesIn) { close(); model.setAllowFilesIn(peer, it) }
+    CheckItem("Auto-accept files", peer.autoAcceptFiles, enabled = peer.allowFilesIn) { close(); model.setAutoAcceptFiles(peer, it) }
     CheckItem("Stay connected when locked", peer.stayConnected) { close(); model.setStayConnected(peer, it) }
     if (peer.key in state.connected) {
         DropdownMenuItem(text = { Text("Disconnect") }, onClick = { close(); model.disconnect(peer) })
@@ -408,9 +430,15 @@ private fun ConnectionItems(peer: PeerRow, state: UiState, model: Messenger, clo
 
 /** A menu item with a checkbox. The item itself says whether it's checked: screen readers don't get that from a checkbox that takes no taps. */
 @Composable
-private fun CheckItem(label: String, checked: Boolean, onChange: (Boolean) -> Unit) = DropdownMenuItem(
+private fun CheckItem(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onChange: (Boolean) -> Unit,
+) = DropdownMenuItem(
     text = { Text(label) },
-    trailingIcon = { Checkbox(checked = checked, onCheckedChange = null) },
+    trailingIcon = { Checkbox(checked = checked, onCheckedChange = null, enabled = enabled) },
+    enabled = enabled,
     onClick = { onChange(!checked) },
     modifier = Modifier.semantics {
         role = Role.Checkbox

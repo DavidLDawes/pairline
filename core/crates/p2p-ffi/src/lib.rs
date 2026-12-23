@@ -92,6 +92,18 @@ pub fn generate_identity() -> R<Identity> {
     })
 }
 
+/// The identity with this private key, working out the public key. Wipes its
+/// copy of the private key; the caller wipes the result's.
+#[uniffi::export]
+pub fn identity_from_private_key(private_key: Vec<u8>) -> R<Identity> {
+    let private_key = Zeroizing::new(private_key);
+    let kp = StaticKeypair::from_private(&private_key)?;
+    Ok(Identity {
+        public_key: kp.public.to_vec(),
+        private_key: kp.private_bytes().to_vec(),
+    })
+}
+
 /// 16-byte device ID for a static public key.
 #[uniffi::export]
 pub fn device_id(public_key: Vec<u8>) -> R<Vec<u8>> {
@@ -500,7 +512,12 @@ pub enum Incoming {
     FileDone {
         offer_id: Vec<u8>,
     },
-    /// Messages that have no place in a session (`Hello`, `PairDecision`).
+    /// What the other phone's user has chosen for this one.
+    Preferences {
+        refuses_files: bool,
+    },
+    /// Messages that have no place in a session (`Hello`, `PairDecision`), or
+    /// that a newer build added.
     Other,
 }
 
@@ -542,6 +559,9 @@ impl From<Envelope> for Incoming {
                 data: c.data,
             },
             Some(Body::FileDone(d)) => Self::FileDone { offer_id: d.offer_id },
+            Some(Body::Preferences(p)) => Self::Preferences {
+                refuses_files: p.refuses_files,
+            },
             _ => Self::Other,
         }
     }
@@ -685,6 +705,11 @@ impl SecureSession {
     /// This phone has deleted the pairing. Send this, then close.
     pub fn seal_unpair(&self) -> R<Vec<u8>> {
         self.seal(Body::Unpair(proto::Unpair {}))
+    }
+
+    /// Tell the other phone whether this one's user refuses files from it.
+    pub fn seal_preferences(&self, refuses_files: bool) -> R<Vec<u8>> {
+        self.seal(Body::Preferences(proto::Preferences { refuses_files }))
     }
 
     pub fn seal_file_offer(

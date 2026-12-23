@@ -299,6 +299,56 @@ class PairlineStoreTest {
     }
 
     @Test
+    fun turningFilesOffStopsThoseUnfinished() = runBlocking {
+        store.savePeer(ann, secret, "Ann")
+        store.savePeer(bob, secret, "Bob")
+        suspend fun offer(peer: ByteArray, n: Int) =
+            store.offeredFile(peer, id(n), "f$n", 10, "a/b", ByteArray(32), 1).file!!.state
+        suspend fun state(peer: ByteArray, n: Int) = store.incoming(peer, id(n))!!.file!!.state
+        assertTrue(store.allowsFilesIn(ann))
+        assertFalse(store.allowsFilesIn(ByteArray(32)))
+
+        assertEquals(FileState.AWAITING, offer(ann, 1))
+        offer(bob, 1)
+        for (n in 2..4) {
+            offer(ann, n)
+            store.decideFile(ann, id(n), accept = true)
+        }
+        store.fileArrived(ann, id(3))
+        store.fileFailed(ann, id(4), outgoing = false, reason = "not enough space")
+        assertEquals(1, store.awaitingFiles(ann))
+
+        val partial = store.refuseFilesIn(ann, "off").map { it[0].toInt() }
+        assertEquals(setOf(2, 4), partial.toSet())
+        assertFalse(store.allowsFilesIn(ann))
+        assertEquals(
+            listOf(FileState.REFUSED, FileState.FAILED, FileState.DONE, FileState.FAILED),
+            (1..4).map { state(ann, it) },
+        )
+        assertEquals(0, store.awaitingFiles(ann))
+        // Bob's are untouched.
+        assertTrue(store.allowsFilesIn(bob))
+        assertEquals(FileState.AWAITING, state(bob, 1))
+
+        // On again: what the user never accepted asks again, what they did goes on.
+        store.allowFilesIn(ann)
+        assertEquals(FileState.AWAITING, offer(ann, 1))
+        assertEquals(FileState.PENDING, offer(ann, 2))
+
+        // The other phone's choice shows in the list, until the phones pair again.
+        suspend fun refuses() = store.conversations().first().first { it.publicKey.contentEquals(ann) }.refusesFiles
+        store.setRefusesFiles(ann, true)
+        assertTrue(refuses())
+        store.savePeer(ann, secret, "Ann")
+        assertFalse(refuses())
+
+        assertTrue(store.hasPairings())
+        store.markUnpaired(ann)
+        store.markUnpaired(bob)
+        assertFalse(store.hasPairings())
+    }
+
+    @Test
     fun nothingReadableOnDisk() = runBlocking {
         store.savePeer(ann, secret, "Ann Plaintext")
         store.queue(ann, id(1), "a secret message", 1)

@@ -17,6 +17,8 @@ android {
     }
 
     testOptions {
+        // android.util.Log does nothing in unit tests.
+        unitTests.isReturnDefaultValues = true
         unitTests.all {
             // Unit tests run against the real core: the host build that
             // :core-bindings makes for UniFFI.

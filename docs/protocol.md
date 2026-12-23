@@ -213,6 +213,17 @@ blocked. It also closes when one message can't be sent for that long, because
 the other side has stopped reading. A phone that is killed or loses its network
 may never close its end.
 
+**Acknowledging texts:** a receiver sends `Ack` for a text only once it is
+stored. One that can't store it, because the phone is nearly full, sends
+nothing; the sender sends the text again on the next session. A receiver may
+also slow down reading from a peer that sends far more than people write.
+
+**Preferences:** each side sends `Preferences { refuses_files }` at the start
+of every session and whenever its user changes the setting. While
+`refuses_files` is true it rejects every `FileOffer`, so the other side stops
+its user from sending files. A side that has never received one assumes files
+are welcome.
+
 **Rekeying:** after 2^20 messages or 2^30 plaintext bytes in one direction,
 the sender sends `Envelope { rekey: {} }` and then rotates its outgoing key
 (Noise `Rekey()`); the receiver rotates its incoming key right after reading
@@ -287,7 +298,11 @@ FileDone   ------------------------------>  checks length and hash, stores the f
   `declined` when the receiving user said no, or `deleted on the other phone`
   when that user deleted it. The sender stops offering that file. A receiver
   discards a damaged file. A declined or deleted file is refused again if
-  offered again. A file already acknowledged keeps its state, whatever
+  offered again. `the other phone has file transfers turned off` goes with
+  `refuses_files`: also for files on their way or awaiting an answer when the
+  user turns them off, whose bytes the receiver then deletes. Too many offers
+  awaiting an answer (more than 50 from one phone) is a reason too. Those files
+  can be offered again later. A file already acknowledged keeps its state, whatever
   arrives about it later.
 - **Withdrawing.** The sender sends `FileReject` for its own offer when its
   user deletes the file before it is acknowledged, with the same reason. The
@@ -315,3 +330,5 @@ added `FileOffer.sent_at_ms` and began using the file messages, without a
 prologue change: an older build ignores file messages, so a file offered to
 it stays waiting. `Close` reasons and `Unpair` came into use the same way: an
 older build treats any `Close` as a plain close and ignores `Unpair`.
+`Preferences` likewise: an older build ignores it, and just has its offers
+rejected.

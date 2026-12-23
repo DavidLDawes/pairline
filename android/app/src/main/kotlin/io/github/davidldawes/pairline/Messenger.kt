@@ -43,6 +43,7 @@ import io.github.davidldawes.pairline.net.discoveryWindows
 import io.github.davidldawes.pairline.net.hostPairing
 import io.github.davidldawes.pairline.net.ClosedByPeer
 import io.github.davidldawes.pairline.net.LocalNetworks
+import io.github.davidldawes.pairline.net.Allowance
 import io.github.davidldawes.pairline.net.joinPairing
 import io.github.davidldawes.pairline.net.lanAddresses
 import io.github.davidldawes.pairline.net.newMessageId
@@ -75,6 +76,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -95,6 +99,10 @@ data class PeerRow(
     val autoAcceptFiles: Boolean = false,
     /** Stay connected to this phone while this one is locked, at some cost in battery. */
     val stayConnected: Boolean = true,
+    /** Take files from this phone at all. */
+    val allowFilesIn: Boolean = true,
+    /** That phone takes no files from this one. */
+    val refusesFiles: Boolean = false,
     /** The name to offer when renaming: [name] without a device ID added to tell two apart. */
     val plainName: String = name,
     /** That phone deleted the pairing; the chat can be read but not continued. */
@@ -224,6 +232,15 @@ class Messenger private constructor(private val application: Application) {
     /** When the user last asked to connect to each peer, to tell them if it refuses. */
     private val askedAt = mutableMapOf<String, Long>()
 
+    /** How much each peer may still store here before it has to slow down; kept across connections. */
+    private val allowances = ConcurrentHashMap<String, Allowance>()
+
+    /** When the user was last told that this phone is too full for messages. */
+    @Volatile private var spaceWarnedAt: Long? = null
+
+    /** So that the preferences sent last are always the latest. */
+    private val preferences = Mutex()
+
     /** The file exchange on each live connection, by peer. */
     private val exchanges = mutableMapOf<String, FileExchange>()
 
@@ -282,7 +299,8 @@ class Messenger private constructor(private val application: Application) {
                     val name = if (it.displayName in shared) "${it.displayName} ($id)" else it.displayName
                     PeerRow(
                         it.publicKey.toHex(), name, id, it.lastBody, it.lastOutgoing, it.lastAtMs, it.lastFile,
-                        it.unread, it.autoAcceptFiles, it.stayConnected, it.displayName, it.unpaired,
+                        it.unread, it.autoAcceptFiles, it.stayConnected, it.allowFilesIn, it.refusesFiles, it.displayName,
+                        it.unpaired,
                     )
                 }
                 _state.update { it.copy(peers = peers, peersLoaded = true) }
@@ -734,6 +752,7 @@ class Messenger private constructor(private val application: Application) {
      * goes out like a text: now if [peer] is connected, otherwise once it is.
      */
     fun sendFile(peer: PeerRow, uri: Uri) = attempt("Could not send the file") {
+        if (state.value.peers.any { it.key == peer.key && it.refusesFiles }) return@attempt filesRefusedBy(peer)
         val resolver = application.contentResolver
         val now = System.currentTimeMillis()
         val id = newMessageId(now)
@@ -767,6 +786,9 @@ class Messenger private constructor(private val application: Application) {
         notify("Saved ${line.body}")
     }
 
+    /** Say why files can't be sent to [peer]. */
+    fun filesRefusedBy(peer: PeerRow) = notify("${peer.name} has file transfers turned off for this phone")
+
     fun noAppToOpen() = notify("No app on this phone can open that file")
 
     /**
@@ -793,6 +815,28 @@ class Messenger private constructor(private val application: Application) {
     /** Accept files from [peer] without asking, or ask each time. */
     fun setAutoAcceptFiles(peer: PeerRow, on: Boolean) = attempt("Could not change the setting") {
         store.setAutoAcceptFiles(peer.key.hexToBytes(), on)
+    }
+
+    /**
+     * Take files from [peer], or none at all: then those on their way or
+     * awaiting an answer stop, and what arrived of them is deleted. The other
+     * phone is told, now or when it next connects.
+     */
+    fun setAllowFilesIn(peer: PeerRow, on: Boolean) = attempt("Could not change the setting") {
+        val key = peer.key.hexToBytes()
+        if (on) {
+            store.allowFilesIn(key)
+        } else {
+            val unfinished = store.refuseFilesIn(key, "file transfers are off")
+            // Before their bytes go, or a chunk could bring one back.
+            exchanges[peer.key]?.let { files -> attempt("Could not tell ${peer.name}") { files.refuseFiles() }.join() }
+            withContext(Dispatchers.IO) { unfinished.forEach(spool::deletePartial) }
+        }
+        connections[peer.key]?.let { tellPreferences(it) }
+    }
+
+    private suspend fun tellPreferences(connection: PeerConnection) = preferences.withLock {
+        connection.sendPreferences(refusesFiles = !store.allowsFilesIn(connection.peerStatic))
     }
 
     fun setStayConnected(peer: PeerRow, on: Boolean) = attempt("Could not change the setting") {
@@ -836,9 +880,18 @@ class Messenger private constructor(private val application: Application) {
     private inner class Ledger : FileLedger {
         override suspend fun offered(peer: ByteArray, offer: FileOffer): StoredIncoming {
             val mimeType = offer.mimeType.takeIf { MIME_TYPE.matches(it) } ?: GENERIC_TYPE
-            val isNew = store.incoming(peer, offer.id) == null
+            val known = store.incoming(peer, offer.id)
+            // One with a final answer already gets the same one again.
+            val settled = known?.file?.state in SETTLED
+            if (!settled && !store.allowsFilesIn(peer)) return StoredIncoming.refused(OfferStatus.FILES_OFF)
+            val isNew = known == null
+            if (isNew) {
+                if (isFull()) return StoredIncoming.refused(OfferStatus.NO_SPACE)
+                if (store.awaitingFiles(peer) >= MAX_AWAITING) return StoredIncoming.refused(OfferStatus.TOO_MANY)
+            }
             val stored = store.offeredFile(peer, offer.id, offer.name, offer.size, mimeType, offer.hash, offer.sentAtMs)
             if (isNew && stored.file?.state == FileState.AWAITING) announce(peer, "Wants to send you ${stored.body}")
+            if (isNew) pace(peer, 0)
             // A text with this ID: nothing matches, so the offer is refused.
             val file = stored.file ?: return StoredIncoming(-1, ByteArray(0), OfferStatus.DECLINED)
             val status = when (file.state) {
@@ -870,6 +923,40 @@ class Messenger private constructor(private val application: Application) {
             store.fileWithdrawn(peer, id, "Deleted by the sender")
         }
     }
+
+    // ---------- limits on what a peer can store ----------
+
+    /**
+     * Store a text and tell the user. False if this phone is too full: the
+     * text then stays on the other phone, which sends it again on the next
+     * connection.
+     */
+    private suspend fun receiveText(peer: ByteArray, text: PeerEvent.TextReceived): Boolean {
+        if (isFull()) {
+            warnFull(peer)
+            return false
+        }
+        if (store.addReceived(peer, text.messageId, text.body, text.sentAtMs)) {
+            announce(peer, text.body)
+            pace(peer, text.body.encodeToByteArray().size)
+        }
+        return true
+    }
+
+    private suspend fun isFull() =
+        withContext(Dispatchers.IO) { spool.usableSpace() } < FileExchange.TEXT_SPACE_MARGIN
+
+    private suspend fun warnFull(peer: ByteArray) {
+        val now = SystemClock.elapsedRealtime()
+        if (spaceWarnedAt?.let { now - it < SPACE_WARNING_MS } == true) return
+        spaceWarnedAt = now
+        notify("This phone is almost full, so new messages can't be stored. Free some space, then reconnect.")
+        announce(peer, "Sent you a message, but this phone is almost full. Free some space, then reconnect.")
+    }
+
+    /** Wait if [peer] has stored more than its [Allowance] with this. Nothing more is read from it meanwhile. */
+    private suspend fun pace(peer: ByteArray, bytes: Int) =
+        delay(allowances.computeIfAbsent(peer.toHex()) { Allowance(nowMs = SystemClock::elapsedRealtime) }.use(bytes))
 
     // ---------- sessions ----------
 
@@ -1002,16 +1089,17 @@ class Messenger private constructor(private val application: Application) {
                     // each chunk crossing it slows transfers and the screen.
                     val files = FileExchange(connection, spool, ledger, this + Dispatchers.Default, ::onProgress)
                     exchanges[key] = files
-                    launch { sendOutbox(connection, files) }
+                    launch {
+                        tellPreferences(connection)
+                        sendOutbox(connection, files)
+                    }
                     try {
                         withContext(Dispatchers.Default) {
                             connection.run { event ->
                                 // A text is acknowledged once this returns, so store it first.
                                 when (event) {
-                                    is PeerEvent.TextReceived -> {
-                                        val new = store.addReceived(connection.peerStatic, event.messageId, event.body, event.sentAtMs)
-                                        if (new) announce(connection.peerStatic, event.body)
-                                    }
+                                    is PeerEvent.TextReceived -> event.stored = receiveText(connection.peerStatic, event)
+                                    is PeerEvent.Preferences -> store.setRefusesFiles(connection.peerStatic, event.refusesFiles)
                                     is PeerEvent.Delivered -> store.markDelivered(connection.peerStatic, event.messageIds)
                                     is PeerEvent.File -> files.handle(event)
                                 }
@@ -1026,6 +1114,11 @@ class Messenger private constructor(private val application: Application) {
                 closedByPeer(key, e.reason)
             } catch (_: IOException) {
             } catch (_: CoreException) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A bug, but one that a peer reached must not take the app down.
+                Log.e(TAG, "a connection failed: ${e.javaClass.name}")
             } finally {
                 connection.close()
                 if (connections[key] === connection) {
@@ -1071,7 +1164,10 @@ class Messenger private constructor(private val application: Application) {
     private fun parseEndpoint(text: String): Endpoint =
         Endpoint.parse(text) ?: throw IOException("enter an address like 192.168.1.5:$DEFAULT_PORT")
 
-    private fun loadIdentity(): Identity = guardKeystore { identities.loadOrCreate() }
+    private fun loadIdentity(): Identity = guardKeystore {
+        // Off the main thread, as everything that loads the identity is.
+        identities.loadOrCreate { runBlocking { store.hasPairings() } }
+    }
 
     /** Keystore failures join the I/O errors that callers already handle. */
     private fun <T> guardKeystore(block: () -> T): T = try {
@@ -1152,6 +1248,14 @@ class Messenger private constructor(private val application: Application) {
         private val MIME_TYPE = Regex("[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}", RegexOption.IGNORE_CASE)
 
         private const val PROGRESS_MS = 250L
+
+        /** Incoming files whose state no new offer of them changes. */
+        private val SETTLED = setOf(FileState.DONE, FileState.DECLINED, FileState.DELETED)
+
+        /** Most files from one peer that may await the user's answer at once. */
+        private const val MAX_AWAITING = 50
+
+        private const val SPACE_WARNING_MS = 10 * 60_000L
 
         /** Texts a chat shows, newest last. Older ones stay stored. */
         private const val SHOWN_MESSAGES = 500

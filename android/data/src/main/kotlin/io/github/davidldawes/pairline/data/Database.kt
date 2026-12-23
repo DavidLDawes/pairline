@@ -34,6 +34,10 @@ internal class PeerEntity(
     @ColumnInfo(name = "unpaired", defaultValue = "0") val unpaired: Boolean = false,
     /** Keep this phone awake while this peer is connected; added in version 6. */
     @ColumnInfo(name = "stay_connected", defaultValue = "1") val stayConnected: Boolean = true,
+    /** Take files from this peer at all; added in version 7. */
+    @ColumnInfo(name = "allow_files_in", defaultValue = "1") val allowFilesIn: Boolean = true,
+    /** The other phone last said it takes no files from this one; added in version 7. */
+    @ColumnInfo(name = "refuses_files", defaultValue = "0") val refusesFiles: Boolean = false,
 )
 
 /**
@@ -88,6 +92,8 @@ internal class ConversationRow(
     val unread: Int,
     @ColumnInfo(name = "auto_accept_files") val autoAcceptFiles: Boolean,
     @ColumnInfo(name = "stay_connected") val stayConnected: Boolean,
+    @ColumnInfo(name = "allow_files_in") val allowFilesIn: Boolean,
+    @ColumnInfo(name = "refuses_files") val refusesFiles: Boolean,
     val unpaired: Boolean,
 )
 
@@ -107,13 +113,13 @@ internal interface PairlineDao {
     @Query(
         "INSERT INTO peers (public_key, pair_secret, display_name) VALUES (:publicKey, :pairSecret, :displayName) " +
             "ON CONFLICT (public_key) DO UPDATE SET pair_secret = excluded.pair_secret, " +
-            "display_name = excluded.display_name, unpaired = 0",
+            "display_name = excluded.display_name, unpaired = 0, refuses_files = 0",
     )
     suspend fun savePeer(publicKey: ByteArray, pairSecret: ByteArray, displayName: String)
 
     /** Newest conversation first; peers with no texts last, oldest pairing first. */
     @Query(
-        "SELECT p.public_key, COALESCE(p.nickname, p.display_name) AS display_name, p.auto_accept_files, p.stay_connected, p.unpaired, m.body AS last_body, m.outgoing AS last_outgoing, " +
+        "SELECT p.public_key, COALESCE(p.nickname, p.display_name) AS display_name, p.auto_accept_files, p.stay_connected, p.allow_files_in, p.refuses_files, p.unpaired, m.body AS last_body, m.outgoing AS last_outgoing, " +
             "m.sent_at_ms AS last_at, m.file_size IS NOT NULL AS last_file, (SELECT COUNT(*) FROM messages u WHERE u.peer_key = p.public_key " +
             "AND u.outgoing = 0 AND u.id > p.last_read_id) AS unread FROM peers p " +
             "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages x WHERE x.peer_key = p.public_key) " +
@@ -137,6 +143,9 @@ internal interface PairlineDao {
     suspend fun setNickname(peer: ByteArray, nickname: String?)
 
     /** Keep the chat, but nothing that could connect. */
+    @Query("SELECT EXISTS (SELECT 1 FROM peers WHERE unpaired = 0)")
+    suspend fun hasPairings(): Boolean
+
     @Query("SELECT EXISTS (SELECT 1 FROM peers WHERE public_key = :peer)")
     suspend fun hasPeer(peer: ByteArray): Boolean
 
@@ -206,6 +215,43 @@ internal interface PairlineDao {
     @Query("UPDATE peers SET stay_connected = :on WHERE public_key = :peer")
     suspend fun setStayConnected(peer: ByteArray, on: Boolean)
 
+    @Query("SELECT allow_files_in FROM peers WHERE public_key = :peer")
+    suspend fun allowFilesIn(peer: ByteArray): Boolean?
+
+    @Query("UPDATE peers SET allow_files_in = :on WHERE public_key = :peer")
+    suspend fun setAllowFilesIn(peer: ByteArray, on: Boolean)
+
+    @Query("UPDATE peers SET refuses_files = :on WHERE public_key = :peer AND refuses_files != :on")
+    suspend fun setRefusesFiles(peer: ByteArray, on: Boolean)
+
+    @Query(
+        "SELECT message_id FROM messages WHERE peer_key = :peer AND outgoing = 0 AND file_size IS NOT NULL " +
+            "AND file_state IN (${FileState.PENDING}, ${FileState.FAILED})",
+    )
+    suspend fun unfinishedFiles(peer: ByteArray): List<ByteArray>
+
+    @Query(
+        "UPDATE messages SET file_error = :error, " +
+            "file_state = CASE file_state WHEN ${FileState.AWAITING} THEN ${FileState.REFUSED} ELSE ${FileState.FAILED} END " +
+            "WHERE peer_key = :peer AND outgoing = 0 AND file_size IS NOT NULL " +
+            "AND file_state IN (${FileState.PENDING}, ${FileState.AWAITING})",
+    )
+    suspend fun stopIncomingFiles(peer: ByteArray, error: String)
+
+    /** Take no more files from a peer; returns the IDs of those that may be here in part. */
+    @Transaction
+    suspend fun refuseFiles(peer: ByteArray, error: String): List<ByteArray> {
+        setAllowFilesIn(peer, false)
+        val unfinished = unfinishedFiles(peer)
+        stopIncomingFiles(peer, error)
+        return unfinished
+    }
+
+    @Query(
+        "SELECT COUNT(*) FROM messages WHERE peer_key = :peer AND outgoing = 0 AND file_state = ${FileState.AWAITING}",
+    )
+    suspend fun awaitingFiles(peer: ByteArray): Int
+
     /** The user's answer to an incoming file; only a file still awaiting one changes. */
     @Query(
         "UPDATE messages SET file_state = :state, file_error = :error WHERE peer_key = :peer AND outgoing = 0 " +
@@ -224,7 +270,8 @@ internal interface PairlineDao {
     /**
      * Store an incoming file's offer unless it is stored already: accepted if
      * the peer's files are auto-accepted, otherwise awaiting the user. A
-     * failed one, which the user accepted before, starts again.
+     * failed one, which the user accepted before, starts again; one refused
+     * while files were off is treated as new.
      */
     @Transaction
     suspend fun offeredFile(
@@ -239,8 +286,9 @@ internal interface PairlineDao {
         val state = if (autoAcceptFiles(peer) == true) FileState.PENDING else FileState.AWAITING
         addReceivedFile(peer, messageId, name, sentAtMs, size, hash, mimeType, state)
         val stored = message(peer, outgoing = false, messageId = messageId)!!
-        if (stored.fileState == FileState.FAILED) {
-            setFileState(peer, outgoing = false, messageId = messageId, state = FileState.PENDING, error = null)
+        if (stored.fileState == FileState.FAILED || stored.fileState == FileState.REFUSED) {
+            val again = if (stored.fileState == FileState.FAILED) FileState.PENDING else state
+            setFileState(peer, outgoing = false, messageId = messageId, state = again, error = null)
             return message(peer, outgoing = false, messageId = messageId)!!
         }
         return stored
@@ -256,7 +304,7 @@ internal interface PairlineDao {
     @Query(
         "UPDATE messages SET file_state = ${FileState.DELETED}, file_error = :reason " +
             "WHERE peer_key = :peer AND outgoing = 0 AND message_id = :messageId AND file_size IS NOT NULL " +
-            "AND file_state IN (${FileState.PENDING}, ${FileState.AWAITING}, ${FileState.FAILED})",
+            "AND file_state IN (${FileState.PENDING}, ${FileState.AWAITING}, ${FileState.FAILED}, ${FileState.REFUSED})",
     )
     suspend fun withdrawFile(peer: ByteArray, messageId: ByteArray, reason: String): Int
 
@@ -286,7 +334,8 @@ internal interface PairlineDao {
  * [DECLINED] are for incoming files the user must accept (version 4).
  * [DELETED]: its bytes are gone and the row stays, so a repeated offer is
  * refused; an outgoing one is [MessageEntity.delivered] once the other phone
- * has been told.
+ * has been told. [REFUSED]: an incoming one was awaiting the user when they
+ * turned files from that peer off.
  */
 object FileState {
     const val PENDING = 0
@@ -295,17 +344,19 @@ object FileState {
     const val AWAITING = 3
     const val DECLINED = 4
     const val DELETED = 5
+    const val REFUSED = 6
 }
 
 @Database(
     entities = [PeerEntity::class, MessageEntity::class],
-    version = 6,
+    version = 7,
     autoMigrations = [
         AutoMigration(from = 1, to = 2, spec = MarkExistingRead::class),
         AutoMigration(from = 2, to = 3),
         AutoMigration(from = 3, to = 4),
         AutoMigration(from = 4, to = 5),
         AutoMigration(from = 5, to = 6),
+        AutoMigration(from = 6, to = 7),
     ],
 )
 internal abstract class PairlineDatabase : RoomDatabase() {
