@@ -9,9 +9,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import io.github.davidldawes.pairline.core.deviceId
 
 /**
  * Pairline's notifications: one per peer for texts and files that arrive
@@ -65,13 +67,13 @@ class Notifications(private val context: Context) {
             .setContentIntent(openChat(peer))
             .setAutoCancel(true)
             .build()
-        post(idFor(peer), notification)
+        post(peer, notification)
     }
 
     /** The chat is on screen: its notification has nothing left to say. */
     fun clear(peer: String) {
         lines.remove(peer)
-        manager.cancel(idFor(peer))
+        manager.cancel(tagFor(peer), MESSAGE_ID)
     }
 
     /** [MessagingService]'s notification. */
@@ -93,10 +95,10 @@ class Notifications(private val context: Context) {
             .build()
     }
 
-    private fun post(id: Int, notification: Notification) {
+    private fun post(peer: String, notification: Notification) {
         val allowed = Build.VERSION.SDK_INT < 33 ||
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        if (allowed && manager.areNotificationsEnabled()) manager.notify(id, notification)
+        if (allowed && manager.areNotificationsEnabled()) manager.notify(tagFor(peer), MESSAGE_ID, notification)
     }
 
     private fun openChat(peer: String) = openApp(peer)
@@ -104,10 +106,14 @@ class Notifications(private val context: Context) {
     private fun openApp(peer: String?): PendingIntent {
         val intent = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        if (peer != null) intent.putExtra(MainActivity.EXTRA_PEER, peer)
-        // One pending intent per peer, so each opens its own chat.
+        if (peer != null) {
+            intent.putExtra(MainActivity.EXTRA_PEER, peer)
+            // Android takes intents that differ only in extras for the same
+            // one. This keeps each peer's apart, so it opens its own chat.
+            intent.setData(Uri.fromParts("pairline-chat", tagFor(peer), null))
+        }
         return PendingIntent.getActivity(
-            context, peer?.hashCode() ?: 0, intent,
+            context, 0, intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
     }
@@ -118,7 +124,13 @@ class Notifications(private val context: Context) {
         private const val CONNECTIONS = "connections"
         private const val MAX_LINES = 5
 
-        /** Not [SERVICE_ID], and the same for a peer each time. */
-        private fun idFor(peer: String) = 1000 + (peer.hashCode() and 0xffffff)
+        /** For every peer's, told apart by tag. Not [SERVICE_ID]. */
+        private const val MESSAGE_ID = 2
+
+        /**
+         * The peer's device ID: a hash too long to find another key for.
+         * Not the key itself, since Android may log tags.
+         */
+        private fun tagFor(peer: String) = deviceId(peer.hexToBytes()).toHex()
     }
 }

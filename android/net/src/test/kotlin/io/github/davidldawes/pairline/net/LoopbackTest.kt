@@ -608,11 +608,11 @@ class LoopbackTest {
         var newOffers = OfferStatus.ACCEPTED
 
         override suspend fun offered(peer: ByteArray, offer: FileOffer) =
-            incoming.getOrPut(offer.id.toHex()) { StoredIncoming(offer.size, offer.hash, newOffers) }
+            incoming.getOrPut(offer.id.toHex()) { StoredIncoming(offer.name, offer.size, offer.hash, newOffers) }
                 .also { offers.send(offer.id.toHex()) }
 
         override suspend fun arrived(peer: ByteArray, id: ByteArray) {
-            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.size, s.hash, OfferStatus.COMPLETE) }
+            incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.name, s.size, s.hash, OfferStatus.COMPLETE) }
         }
 
         override suspend fun failed(peer: ByteArray, id: ByteArray, outgoing: Boolean, reason: String) {
@@ -626,7 +626,7 @@ class LoopbackTest {
             // As the app does: only a file not yet whole.
             val s = incoming[id.toHex()] ?: return
             if (s.status == OfferStatus.COMPLETE) return
-            incoming[id.toHex()] = StoredIncoming(s.size, s.hash, OfferStatus.DELETED)
+            incoming[id.toHex()] = StoredIncoming(s.name, s.size, s.hash, OfferStatus.DELETED)
             withdrawals.send(id.toHex())
         }
     }
@@ -710,6 +710,23 @@ class LoopbackTest {
     }
 
     @Test
+    fun repeatedOfferKeepsTheFirstName() = test {
+        withFiles { ann, bob ->
+            ann.ledger.newOffers = OfferStatus.AWAITING
+            val first = bob.prepare(bytes, "first.bin")
+            bob.exchange.offer(first)
+            ann.ledger.offers.receive()
+            bob.exchange.offer(FileOffer(first.id, "second.bin", first.size, first.mimeType, first.hash, first.sentAtMs))
+            ann.ledger.offers.receive()
+            delay(200)
+            ann.exchange.approved(first.id)
+            assertEquals(first.id.toHex(), bob.delivered.receive())
+            assertArrayEquals(bytes, ann.spool.received(first.id, "first.bin").readBytes())
+            assertFalse(ann.spool.received(first.id, "second.bin").exists())
+        }
+    }
+
+    @Test
     fun damagedFileIsRefusedAndNotKept() = test {
         withFiles { ann, bob ->
             val offer = bob.prepare(bytes)
@@ -727,7 +744,7 @@ class LoopbackTest {
     fun fileAlreadyReceivedIsOnlyAcknowledged() = test {
         withFiles { ann, bob ->
             val offer = bob.prepare(bytes)
-            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.size, offer.hash, OfferStatus.COMPLETE)
+            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.name, offer.size, offer.hash, OfferStatus.COMPLETE)
             bob.exchange.offer(offer)
             assertEquals(offer.id.toHex(), bob.delivered.receive())
             assertTrue(bob.progress.isEmpty())
@@ -760,7 +777,7 @@ class LoopbackTest {
     fun declinedFileStaysDeclined() = test {
         withFiles { ann, bob ->
             val offer = bob.prepare(bytes)
-            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.size, offer.hash, OfferStatus.DECLINED)
+            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.name, offer.size, offer.hash, OfferStatus.DECLINED)
             bob.exchange.offer(offer)
             assertEquals("declined", bob.ledger.failures.receive())
             assertTrue(bob.progress.isEmpty())
@@ -830,7 +847,7 @@ class LoopbackTest {
             val offer = bob.prepare(big, "big.bin")
             bob.exchange.offer(offer)
             moving(ann)
-            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.size, offer.hash, OfferStatus.DELETED)
+            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.name, offer.size, offer.hash, OfferStatus.DELETED)
             ann.exchange.withdraw(offer.id)
             assertEquals(FileExchange.DELETED, bob.ledger.failures.receive())
             assertFalse(ann.spool.partial(offer.id).exists())

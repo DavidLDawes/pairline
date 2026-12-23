@@ -149,7 +149,7 @@ class LanDiscovery(context: Context) {
         private var ownName: String? = null
         private var tags: DiscoveryTags? = null
         private val services = mutableMapOf<String, Service>()
-        private val queue = ArrayDeque<String>()
+        private val queue = ResolveQueue()
         private var resolving: String? = null
         private var resolveTimeout: Job? = null
         private var callback: Any? = null
@@ -173,8 +173,15 @@ class LanDiscovery(context: Context) {
                 is Event.Found -> {
                     val name = event.info.serviceName
                     if (name == ownName || name in services) return
+                    if (services.size >= MAX_SERVICES) {
+                        // The oldest that is no paired phone. A real one advertises
+                        // under a new name within ten minutes.
+                        val oldest = services.entries.firstOrNull { it.value.peer == null && it.key != resolving } ?: return
+                        services.remove(oldest.key)
+                        queue.remove(oldest.key)
+                    }
                     services[name] = Service(event.info)
-                    queue.addLast(name)
+                    queue.add(name)
                 }
                 is Event.Lost -> forget(event.name)
                 is Event.Resolved -> {
@@ -190,7 +197,7 @@ class LanDiscovery(context: Context) {
                     finishResolving()
                     // NSD often fails once and then works.
                     val service = services[event.name] ?: return
-                    if (++service.failures < MAX_RESOLVE_ATTEMPTS) queue.addLast(event.name)
+                    if (++service.failures < MAX_RESOLVE_ATTEMPTS) queue.retry(event.name)
                 }
                 is Event.NewTags -> {
                     tags = event.tags
@@ -210,7 +217,7 @@ class LanDiscovery(context: Context) {
         /** One resolve at a time: older Android versions reject a second. */
         private fun resolveNext() {
             if (resolving != null) return
-            val name = queue.removeFirstOrNull() ?: return
+            val name = queue.next() ?: return
             val info = services[name]?.info ?: return resolveNext()
             resolving = name
             resolveTimeout = scope.launch {
@@ -292,8 +299,11 @@ class LanDiscovery(context: Context) {
     private companion object {
         const val TAG = "LanDiscovery"
         const val RETRY_MS = 30_000L
-        const val RESOLVE_TIMEOUT_MS = 10_000L
+        const val RESOLVE_TIMEOUT_MS = 5_000L
         const val MAX_RESOLVE_ATTEMPTS = 3
+
+        /** Adverts to remember, so that false ones can't fill the memory. */
+        const val MAX_SERVICES = 256
         val random = SecureRandom()
 
         /** IPv4 first; link-local IPv6 needs an interface, which an Endpoint can't carry. */

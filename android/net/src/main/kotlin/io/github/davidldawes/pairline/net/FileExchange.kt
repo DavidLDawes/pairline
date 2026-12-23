@@ -52,11 +52,11 @@ enum class OfferStatus {
     NO_SPACE,
 }
 
-/** What the app has stored about an incoming file. */
-class StoredIncoming(val size: Long, val hash: ByteArray, val status: OfferStatus) {
+/** What the app has stored about an incoming file; [name] is the one it will look for. */
+class StoredIncoming(val name: String, val size: Long, val hash: ByteArray, val status: OfferStatus) {
     companion object {
         /** The answer to an offer that wasn't stored. */
-        fun refused(status: OfferStatus) = StoredIncoming(-1, ByteArray(0), status)
+        fun refused(status: OfferStatus) = StoredIncoming("", -1, ByteArray(0), status)
     }
 }
 
@@ -294,8 +294,10 @@ class FileExchange(
 
     private suspend fun offered(m: Incoming.FileOffer) {
         if (m.size > Long.MAX_VALUE.toULong()) return reject(m.offerId, "the file is too large")
-        val offer = FileOffer(m.offerId, safeFileName(m.name), m.size.toLong(), m.mimeType, m.blake3Hash, m.sentAtMs)
-        val stored = ledger.offered(peer, offer)
+        val offered = FileOffer(m.offerId, safeFileName(m.name), m.size.toLong(), m.mimeType, m.blake3Hash, m.sentAtMs)
+        val stored = ledger.offered(peer, offered)
+        // A repeat may come with another name, but the app looks for the first.
+        val offer = FileOffer(offered.id, stored.name, offered.size, offered.mimeType, offered.hash, offered.sentAtMs)
         when (stored.status) {
             OfferStatus.FILES_OFF -> return reject(offer.id, FILES_OFF)
             OfferStatus.TOO_MANY -> return reject(offer.id, "too many files are waiting for an answer")

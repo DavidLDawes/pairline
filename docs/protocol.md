@@ -348,7 +348,10 @@ FileDone   ------------------------------>  checks length and hash, stores the f
   arriving for a file it no longer receives.
 - **Names.** The name is for display. A receiver never uses it as a path as
   given: it removes path separators, control and formatting characters (such
-  as right-to-left overrides) and leading dots first.
+  as right-to-left overrides) and leading dots first. If an offer is repeated
+  with another name, the first one stays.
+- **Types.** `mime_type` is only a claim. The app opens a received file as what
+  its name's extension stands for, which the user can see.
 
 ## Versioning
 
