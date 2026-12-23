@@ -41,17 +41,32 @@ enum class OfferStatus {
 
     /** The user deleted it here. */
     DELETED,
+
+    /** Not stored: files from this peer are turned off, see [FileExchange.FILES_OFF]. */
+    FILES_OFF,
+
+    /** Not stored: too many files from this peer await an answer. */
+    TOO_MANY,
+
+    /** Not stored: this phone is nearly full. */
+    NO_SPACE,
 }
 
 /** What the app has stored about an incoming file. */
-class StoredIncoming(val size: Long, val hash: ByteArray, val status: OfferStatus)
+class StoredIncoming(val size: Long, val hash: ByteArray, val status: OfferStatus) {
+    companion object {
+        /** The answer to an offer that wasn't stored. */
+        fun refused(status: OfferStatus) = StoredIncoming(-1, ByteArray(0), status)
+    }
+}
 
 /** The app's record of files, in its database. The bytes live in a [FileSpool]. */
 interface FileLedger {
     /**
      * Record an incoming offer unless one with its ID is stored; return what
-     * is stored. A new one is accepted or awaits the user, as the app decides.
-     * A failed one starts again.
+     * is stored. A new one is accepted, awaits the user or is
+     * [refused][StoredIncoming.refused], as the app decides. A failed one
+     * starts again.
      */
     suspend fun offered(peer: ByteArray, offer: FileOffer): StoredIncoming
 
@@ -72,7 +87,28 @@ interface FileLedger {
  * App-private folders for file bytes, one folder per file named by its ID.
  * Names from the other phone go through [safeFileName] before use.
  */
-class FileSpool(private val root: File) {
+class FileSpool(private val root: File, private val free: (File) -> Long = File::getUsableSpace) {
+    /** Room set aside for the rest of a file being received: [bytes] of the file [id]. */
+    internal class Reservation(val id: String, @Volatile var bytes: Long)
+
+    /** Those of every connection. A file resuming on a new one may briefly have two. */
+    private val reservations = HashSet<Reservation>()
+
+    /**
+     * Set room aside for [bytes] more of a file, keeping
+     * [FileExchange.SPACE_MARGIN] free after it and everything else on its
+     * way. Null if there isn't enough. [release] it at the end.
+     */
+    internal fun reserve(id: String, bytes: Long): Reservation? = synchronized(reservations) {
+        val others = reservations.sumOf { if (it.id == id) 0 else it.bytes }
+        if (usableSpace() - others - bytes < FileExchange.SPACE_MARGIN) return null
+        Reservation(id, bytes).also(reservations::add)
+    }
+
+    internal fun release(reservation: Reservation) {
+        synchronized(reservations) { reservations.remove(reservation) }
+    }
+
     /** This phone's copy of a file it sends, made when the user picks it. */
     fun sent(id: ByteArray, name: String) = File(root, "sent/${id.toHex()}/${safeFileName(name)}")
 
@@ -86,8 +122,13 @@ class FileSpool(private val root: File) {
         listOf("sent/$hex", "received/$hex", "partial/$hex").forEach { File(root, it).deleteRecursively() }
     }
 
+    /** Delete what arrived of a file not yet whole. Blocks. */
+    fun deletePartial(id: ByteArray) {
+        partial(id).delete()
+    }
+
     /** Bytes free where files go. */
-    fun usableSpace(): Long = root.apply { mkdirs() }.usableSpace
+    fun usableSpace(): Long = free(root.apply { mkdirs() })
 
     /**
      * Copy [input] into this phone's copy of an outgoing file, hashing it on
@@ -139,13 +180,17 @@ class FileExchange(
 ) {
     private val peer = connection.peerStatic
 
-    private class Receiving(val offer: FileOffer, var have: Long) {
+    private inner class Receiving(val offer: FileOffer, var have: Long, val room: FileSpool.Reservation) {
         /** The partial file, open for appending while chunks arrive. */
         var output: FileOutputStream? = null
+
+        /** [have] when the free space was last checked. */
+        var checkedAt = have
 
         fun close() {
             runCatching { output?.close() }
             output = null
+            spool.release(room)
         }
     }
 
@@ -208,6 +253,16 @@ class FileExchange(
         connection.send { it.sealFileReject(id, DELETED) }
     }
 
+    /**
+     * Files from the other phone are now turned off: drop those on their way
+     * or awaiting an answer, and say so. New offers are the ledger's to refuse.
+     */
+    suspend fun refuseFiles() {
+        val ids = awaiting.values.map { it.id } + receiving.values.map { it.offer.id }
+        ids.forEach { dropIncoming(it) }
+        ids.forEach { reject(it, FILES_OFF) }
+    }
+
     private fun halt(id: ByteArray) {
         val key = id.toHex()
         if (sending[key]?.isActive == true) halted.add(key)
@@ -217,19 +272,21 @@ class FileExchange(
     private suspend fun dropIncoming(id: ByteArray) = incoming.withLock {
         val key = id.toHex()
         awaiting.remove(key)
-        receiving.remove(key)?.let {
-            it.close()
-            onProgress(key, null)
-        }
-        withContext(Dispatchers.IO) { spool.partial(id).delete() }
+        stopReceiving(key)
+        withContext(Dispatchers.IO) { spool.deletePartial(id) }
+    }
+
+    private fun stopReceiving(key: String) {
+        val r = receiving.remove(key) ?: return
+        r.close()
+        onProgress(key, null)
     }
 
     /** The connection has ended: report every transfer as stopped. */
     fun stopped() {
         awaiting.clear()
-        (receiving.keys + sending.keys).forEach { onProgress(it, null) }
-        receiving.values.forEach { it.close() }
-        receiving.clear()
+        receiving.keys.toList().forEach(::stopReceiving)
+        sending.keys.forEach { onProgress(it, null) }
         sending.values.forEach { it.cancel() }
     }
 
@@ -239,6 +296,12 @@ class FileExchange(
         if (m.size > Long.MAX_VALUE.toULong()) return reject(m.offerId, "the file is too large")
         val offer = FileOffer(m.offerId, safeFileName(m.name), m.size.toLong(), m.mimeType, m.blake3Hash, m.sentAtMs)
         val stored = ledger.offered(peer, offer)
+        when (stored.status) {
+            OfferStatus.FILES_OFF -> return reject(offer.id, FILES_OFF)
+            OfferStatus.TOO_MANY -> return reject(offer.id, "too many files are waiting for an answer")
+            OfferStatus.NO_SPACE -> return reject(offer.id, NO_SPACE)
+            else -> Unit
+        }
         if (stored.size != offer.size || !stored.hash.contentEquals(offer.hash)) {
             return reject(offer.id, "a different file was already sent with this ID")
         }
@@ -247,23 +310,25 @@ class FileExchange(
             OfferStatus.DECLINED -> reject(offer.id, DECLINED)
             OfferStatus.DELETED -> reject(offer.id, DELETED)
             OfferStatus.AWAITING -> awaiting[offer.id.toHex()] = offer
-            OfferStatus.ACCEPTED -> accept(offer)
+            else -> accept(offer)
         }
     }
 
     /** Ask for the file from what is already here, if there is room for the rest. */
     private suspend fun accept(offer: FileOffer) {
-        val (have, free) = withContext(Dispatchers.IO) {
+        val key = offer.id.toHex()
+        val (have, room) = withContext(Dispatchers.IO) {
             val partial = spool.partial(offer.id)
             if (partial.length() > offer.size) partial.delete()
-            partial.length() to spool.usableSpace()
+            val have = partial.length()
+            have to spool.reserve(key, offer.size - have)
         }
-        if (free - (offer.size - have) < SPACE_MARGIN) {
+        if (room == null) {
             ledger.failed(peer, offer.id, outgoing = false, reason = "not enough space")
-            return reject(offer.id, "not enough space on the other phone")
+            return reject(offer.id, NO_SPACE)
         }
-        receiving.put(offer.id.toHex(), Receiving(offer, have))?.close()
-        onProgress(offer.id.toHex(), have)
+        receiving.put(key, Receiving(offer, have, room))?.close()
+        onProgress(key, have)
         connection.send { it.sealFileAccept(offer.id, have.toULong()) }
     }
 
@@ -273,12 +338,14 @@ class FileExchange(
         // Out of place, perhaps from an earlier accept; FileDone sorts it out.
         if (offset != r.have.toULong()) return@withLock
         if (data.size > r.offer.size - r.have) {
-            receiving.remove(key)
-            r.close()
-            onProgress(key, null)
-            withContext(Dispatchers.IO) { spool.partial(id).delete() }
-            ledger.failed(peer, id, outgoing = false, reason = "arrived damaged")
-            return@withLock reject(id, "the file was longer than offered")
+            return@withLock giveUp(id, "arrived damaged", "the file was longer than offered")
+        }
+        // Other apps use space too, so look again now and then.
+        if (r.have - r.checkedAt >= RECHECK_BYTES) {
+            r.checkedAt = r.have
+            if (withContext(Dispatchers.IO) { spool.usableSpace() } < SPACE_MARGIN / 2) {
+                return@withLock giveUp(id, "not enough space", NO_SPACE)
+            }
         }
         withContext(Dispatchers.IO) {
             val output = r.output ?: spool.partial(id).let {
@@ -288,7 +355,16 @@ class FileExchange(
             output.write(data)
         }
         r.have += data.size
+        r.room.bytes = r.offer.size - r.have
         onProgress(key, r.have)
+    }
+
+    /** Stop receiving a file and delete what arrived; call with [incoming] held. */
+    private suspend fun giveUp(id: ByteArray, reason: String, tellThem: String) {
+        stopReceiving(id.toHex())
+        withContext(Dispatchers.IO) { spool.deletePartial(id) }
+        ledger.failed(peer, id, outgoing = false, reason = reason)
+        reject(id, tellThem)
     }
 
     private suspend fun done(id: ByteArray) = incoming.withLock {
@@ -298,9 +374,7 @@ class FileExchange(
             // Some chunks went missing: ask for the rest.
             return@withLock connection.send { it.sealFileAccept(id, r.have.toULong()) }
         }
-        receiving.remove(key)
-        r.close()
-        onProgress(key, null)
+        stopReceiving(key)
         val ok = withContext(Dispatchers.IO) {
             val partial = spool.partial(id)
             if (!partial.exists()) {
@@ -377,9 +451,20 @@ class FileExchange(
         /** Keep this much free on the receiving phone. */
         const val SPACE_MARGIN = 64L * 1024 * 1024
 
+        /** Texts and offers still get in while this much is free, as they matter more and take less. */
+        const val TEXT_SPACE_MARGIN = SPACE_MARGIN / 2
+
+        /** Check the free space again after this many bytes of a file. */
+        private const val RECHECK_BYTES = 4L * 1024 * 1024
+
+        private const val NO_SPACE = "not enough space on the other phone"
+
         /** `FileReject` reasons that come from the other user's choice, so trying again won't help. */
         const val DECLINED = "declined"
         const val DELETED = "deleted on the other phone"
+
+        /** `FileReject` reason while the other phone takes no files from this one. */
+        const val FILES_OFF = "the other phone has file transfers turned off"
 
         private fun hash(file: File): ByteArray = FileHasher().use { hasher ->
             file.inputStream().use { input ->

@@ -3,6 +3,8 @@
 //! Long-term identity keys and key derivation.
 
 use blake2::{Blake2s256, Blake2sMac256, Digest, digest::KeyInit, digest::Mac};
+use snow::params::DHChoice;
+use snow::resolvers::{CryptoResolver, DefaultResolver};
 use zeroize::Zeroizing;
 
 use crate::{Error, Result, SUITE};
@@ -26,6 +28,21 @@ impl StaticKeypair {
         let params = format!("Noise_XX_{SUITE}").parse().map_err(Error::Noise)?;
         let kp = snow::Builder::new(params).generate_keypair()?;
         Self::from_parts(&kp.private, &kp.public)
+    }
+
+    /// Rebuild a key pair from its private key alone.
+    pub fn from_private(private: &[u8]) -> Result<Self> {
+        if private.len() != KEY_LEN {
+            return Err(Error::State("key length"));
+        }
+        let mut dh = DefaultResolver
+            .resolve_dh(&DHChoice::Curve25519)
+            .ok_or(Error::State("no X25519"))?;
+        dh.set(private);
+        let keypair = Self::from_parts(private, dh.pubkey());
+        // snow doesn't wipe its copy.
+        dh.set(&[0; KEY_LEN]);
+        keypair
     }
 
     /// Rebuild a key pair from stored bytes.
@@ -97,6 +114,23 @@ mod tests {
         let a2 = StaticKeypair::from_parts(a.private_bytes(), &a.public).unwrap();
         assert_eq!(a2.public, a.public);
         assert_eq!(a.device_id(), device_id(&a.public));
+    }
+
+    #[test]
+    fn public_key_follows_from_the_private_one() {
+        let a = StaticKeypair::generate().unwrap();
+        assert_eq!(StaticKeypair::from_private(a.private_bytes()).unwrap().public, a.public);
+        assert!(StaticKeypair::from_private(&[1; 31]).is_err());
+        // RFC 7748, section 6.1: Alice's keys.
+        let bytes = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let private = bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let public = bytes("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        assert_eq!(StaticKeypair::from_private(&private).unwrap().public.to_vec(), public);
     }
 
     #[test]

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 package io.github.davidldawes.pairline.net
 
+import android.util.Log
 import io.github.davidldawes.pairline.core.CoreException
 import io.github.davidldawes.pairline.core.PeerStore
 import java.io.IOException
 import java.net.BindException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -35,6 +37,11 @@ class SessionListener(
                         onConnected(PeerConnection.accept(connection, device, peers))
                     } catch (_: IOException) {
                     } catch (_: CoreException) {
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Unexpected, but one handshake must never end the listener.
+                        Log.w(TAG, "a handshake failed: ${e.javaClass.name}")
                     } finally {
                         slots.release()
                     }
@@ -47,6 +54,7 @@ class SessionListener(
 
     private companion object {
         const val MAX_HANDSHAKES = 8
+        const val TAG = "SessionListener"
     }
 }
 

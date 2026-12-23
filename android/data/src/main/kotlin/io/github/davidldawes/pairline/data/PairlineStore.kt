@@ -41,6 +41,10 @@ class Conversation(
     val autoAcceptFiles: Boolean,
     /** Keep this phone awake while this peer is connected. */
     val stayConnected: Boolean,
+    /** Take files from this peer at all. */
+    val allowFilesIn: Boolean,
+    /** The other phone takes no files from this one. */
+    val refusesFiles: Boolean,
     /** The other phone deleted the pairing: the chat can be read, but not continued without pairing again. */
     val unpaired: Boolean,
 )
@@ -109,7 +113,8 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
             rows.map {
                 Conversation(
                     it.publicKey, it.displayName, it.lastBody, it.lastOutgoing == true, it.lastAtMs,
-                    it.lastFile == true, it.unread, it.autoAcceptFiles, it.stayConnected, it.unpaired,
+                    it.lastFile == true, it.unread, it.autoAcceptFiles, it.stayConnected, it.allowFilesIn,
+                    it.refusesFiles, it.unpaired,
                 )
             }
         }
@@ -180,6 +185,28 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
 
     /** Accept files from [peer] without asking, or ask each time. */
     suspend fun setAutoAcceptFiles(peer: ByteArray, on: Boolean) = run { it.setAutoAcceptFiles(peer, on) }
+
+    /** Whether files from [peer] are taken at all. */
+    suspend fun allowsFilesIn(peer: ByteArray): Boolean = run { it.allowFilesIn(peer) ?: false }
+
+    /** Take files from [peer] again, asking or not as [setAutoAcceptFiles] says. */
+    suspend fun allowFilesIn(peer: ByteArray) = run { it.setAllowFilesIn(peer, true) }
+
+    /**
+     * Take no more files from [peer]. Those not yet whole stop, with [error]
+     * for the user; returns the IDs of those that may be here in part, which
+     * the caller deletes.
+     */
+    suspend fun refuseFilesIn(peer: ByteArray, error: String): List<ByteArray> = run { it.refuseFiles(peer, error) }
+
+    /** [peer] says whether it takes files from this phone. */
+    suspend fun setRefusesFiles(peer: ByteArray, on: Boolean) = run { it.setRefusesFiles(peer, on) }
+
+    /** How many files from [peer] await the user's answer. */
+    suspend fun awaitingFiles(peer: ByteArray): Int = run { it.awaitingFiles(peer) }
+
+    /** Whether any phone is paired, rather than only a chat kept from one that was. */
+    suspend fun hasPairings(): Boolean = run { it.hasPairings() }
 
     /** Keep this phone awake while this peer is connected, or not. */
     suspend fun setStayConnected(peer: ByteArray, on: Boolean) = run { it.setStayConnected(peer, on) }

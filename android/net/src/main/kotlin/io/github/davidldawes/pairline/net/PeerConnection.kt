@@ -42,8 +42,17 @@ class ClosedByPeer(val reason: String) : IOException("closed by the other phone 
 
 /** What a live connection reports. IDs are the 16-byte message IDs. */
 sealed interface PeerEvent {
-    class TextReceived(val messageId: ByteArray, val body: String, val sentAtMs: Long) : PeerEvent
+    class TextReceived(val messageId: ByteArray, val body: String, val sentAtMs: Long) : PeerEvent {
+        /**
+         * Set to false if it couldn't be stored: it is then not acknowledged,
+         * and the peer sends it again on the next connection.
+         */
+        var stored = true
+    }
     class Delivered(val messageIds: List<ByteArray>) : PeerEvent
+
+    /** What the peer's user has chosen for this phone: with [refusesFiles], every file is turned down. */
+    class Preferences(val refusesFiles: Boolean) : PeerEvent
 
     /** A file message, for [FileExchange.handle]. */
     class File internal constructor(internal val message: Incoming) : PeerEvent
@@ -142,13 +151,18 @@ class PeerConnection private constructor(
     suspend fun sendText(messageId: ByteArray, body: String, sentAtMs: Long) =
         send { it.sealText(messageId, body, sentAtMs) }
 
+    /** Tell the peer what this phone's user has chosen for it: at the start, and on every change. */
+    suspend fun sendPreferences(refusesFiles: Boolean) = send { it.sealPreferences(refusesFiles) }
+
     private suspend fun handle(message: Incoming, onEvent: suspend (PeerEvent) -> Unit) {
         when (message) {
             is Incoming.Text -> {
-                onEvent(PeerEvent.TextReceived(message.messageId, message.body, message.sentAtMs))
-                send { it.sealAck(listOf(message.messageId)) }
+                val text = PeerEvent.TextReceived(message.messageId, message.body, message.sentAtMs)
+                onEvent(text)
+                if (text.stored) send { it.sealAck(listOf(message.messageId)) }
             }
             is Incoming.Ack -> onEvent(PeerEvent.Delivered(message.messageIds))
+            is Incoming.Preferences -> onEvent(PeerEvent.Preferences(message.refusesFiles))
             is Incoming.Ping -> send { it.sealPong(message.nonce) }
             // The other phone is waiting for this end to close (see sayAndClose).
             is Incoming.Close -> {
@@ -224,6 +238,9 @@ class PeerConnection private constructor(
         /** [ClosedByPeer.reason] when the other phone sent `Unpair`; never sent as a `Close` reason. */
         const val UNPAIRED = "unpaired"
 
+        /** Message 1 without its Hello: Noise's 96 bytes and an ML-KEM-1024 public key. */
+        private const val MIN_FIRST_MESSAGE = 96 + 1568
+
         /** Longest text in UTF-8, leaving room for the envelope in one Noise message. */
         const val MAX_TEXT_BYTES = 60 * 1024
 
@@ -284,6 +301,8 @@ class PeerConnection private constructor(
             peers: PeerStore,
         ): PeerConnection = handshake(connection) {
             val hello = connection.receive()
+            // Decided before the Keystore is asked for the identity.
+            if (hello.size < MIN_FIRST_MESSAGE) throw IOException("not a session")
             val accepted = device.withIdentity { acceptSession(it, hello, device.hello, peers) }
             connection.send(accepted.reply)
             val first = openMessage(accepted.session, connection.receive())

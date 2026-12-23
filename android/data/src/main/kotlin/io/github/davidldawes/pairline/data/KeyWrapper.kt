@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
 import javax.crypto.Cipher
@@ -19,23 +20,31 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * The Keystore key lives in StrongBox when the phone has one, otherwise in
  * the TEE. Wrapped blobs are `iv (12 bytes) || ciphertext+tag` and are safe to
- * store in app-private files; they are useless on any other device.
+ * store in app-private files; they are useless on any other device. Every
+ * Keystore failure is a [GeneralSecurityException]; Android also throws some
+ * as [ProviderException], which nothing would expect.
  */
 class KeyWrapper(
     private val context: Context,
     private val alias: String = DEFAULT_ALIAS,
 ) {
-    fun wrap(plaintext: ByteArray): ByteArray {
+    fun wrap(plaintext: ByteArray): ByteArray = guarded {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
-        return cipher.iv + cipher.doFinal(plaintext)
+        cipher.iv + cipher.doFinal(plaintext)
     }
 
-    fun unwrap(blob: ByteArray): ByteArray {
-        require(blob.size > IV_LEN) { "wrapped blob too short" }
+    fun unwrap(blob: ByteArray): ByteArray = guarded {
+        if (blob.size <= IV_LEN) throw GeneralSecurityException("wrapped blob too short")
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, blob, 0, IV_LEN))
-        return cipher.doFinal(blob, IV_LEN, blob.size - IV_LEN)
+        cipher.doFinal(blob, IV_LEN, blob.size - IV_LEN)
+    }
+
+    private inline fun <T> guarded(block: () -> T): T = try {
+        block()
+    } catch (e: ProviderException) {
+        throw GeneralSecurityException("the Keystore failed", e)
     }
 
     /**

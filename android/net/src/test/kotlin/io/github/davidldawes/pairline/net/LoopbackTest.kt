@@ -9,6 +9,7 @@ import io.github.davidldawes.pairline.core.SessionInitiator
 import io.github.davidldawes.pairline.core.WifiHotspot
 import io.github.davidldawes.pairline.core.WifiSecurity
 import io.github.davidldawes.pairline.core.generateIdentity
+import io.github.davidldawes.pairline.core.identityFromPrivateKey
 import io.github.davidldawes.pairline.core.parseInvite
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -37,6 +38,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -48,9 +50,9 @@ class LoopbackTest {
         private val identity = generateIdentity()
         private val secrets = ConcurrentHashMap<String, ByteArray>()
         val publicKey: ByteArray = identity.publicKey
-        val device = LocalDevice(PeerHello(name, "test", 1u)) {
-            Identity(identity.publicKey.copyOf(), identity.privateKey.copyOf())
-        }
+        val device = LocalDevice(PeerHello(name, "test", 1u), ::load)
+
+        fun load() = Identity(identity.publicKey.copyOf(), identity.privateKey.copyOf())
 
         fun save(peer: NewPeer) {
             secrets[key(peer.peerStatic)] = peer.pairSecret.copyOf()
@@ -392,6 +394,60 @@ class LoopbackTest {
     }
 
     @Test
+    fun aTextNotStoredIsNotAcknowledged() = test {
+        connected { annSide, bobSide ->
+            val delivered = Channel<ByteArray>(Channel.UNLIMITED)
+            val preferences = Channel<Boolean>(Channel.UNLIMITED)
+            val runs = listOf(
+                launch { runCatching { annSide.run { if ((it as? PeerEvent.TextReceived)?.body == "no room") it.stored = false } } },
+                launch {
+                    runCatching {
+                        bobSide.run {
+                            if (it is PeerEvent.Delivered) delivered.send(it.messageIds.single())
+                            if (it is PeerEvent.Preferences) preferences.send(it.refusesFiles)
+                        }
+                    }
+                },
+            )
+            val kept = newMessageId(2)
+            bobSide.sendText(newMessageId(1), "no room", 1)
+            bobSide.sendText(kept, "kept", 2)
+            assertArrayEquals(kept, delivered.receive())
+            annSide.sendPreferences(refusesFiles = true)
+            annSide.sendPreferences(refusesFiles = false)
+            assertEquals(listOf(true, false), List(2) { preferences.receive() })
+            runs.forEach { it.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun anUnexpectedFailureInOneHandshakeDoesNotEndTheListener() = test {
+        pair(accept = true)
+        // Such as a Keystore error nothing expects, but only once.
+        var failed = false
+        val flaky = LocalDevice(PeerHello("Ann", "test", 1u)) {
+            if (failed) return@LocalDevice ann.load()
+            failed = true
+            throw IllegalStateException("busy")
+        }
+        val server = server()
+        val listening = launch { SessionListener(flaky, ann).run(server) { it.close() } }
+        assertTrue(runCatching { connectBobToAnn(server.endpoint()) }.exceptionOrNull() is IOException)
+        assertTrue(failed)
+        connectBobToAnn(server.endpoint()).close()
+        listening.cancelAndJoin()
+    }
+
+    @Test
+    fun identityComesFromThePrivateKeyAlone() {
+        val made = generateIdentity()
+        val again = identityFromPrivateKey(made.privateKey)
+        assertArrayEquals(made.publicKey, again.publicKey)
+        assertArrayEquals(made.privateKey, again.privateKey)
+        assertTrue(runCatching { identityFromPrivateKey(ByteArray(0)) }.exceptionOrNull() is CoreException)
+    }
+
+    @Test
     fun connectionsFromOtherNetworksAreClosedUnread() = test {
         pair(accept = true)
         // Every 127.x address is this computer, so two stand for two networks.
@@ -487,6 +543,9 @@ class LoopbackTest {
         }
     }
 
+    /** Free space on a pretend disk. */
+    private var free = 1L shl 40
+
     private class Side(val spool: FileSpool, val ledger: Ledger = Ledger()) {
         val delivered = Channel<String>(Channel.UNLIMITED)
         val progress = ConcurrentLinkedQueue<Long>()
@@ -499,7 +558,7 @@ class LoopbackTest {
         val transfers = CoroutineScope(coroutineContext + Job())
         try {
             connected { annSide, bobSide ->
-                val ann = Side(FileSpool(File(dir, "ann")))
+                val ann = Side(FileSpool(File(dir, "ann")) { free })
                 val bob = Side(FileSpool(File(dir, "bob")))
                 val runs = listOf(annSide to ann, bobSide to bob).map { (connection, side) ->
                     side.exchange = FileExchange(connection, side.spool, side.ledger, transfers) { _, bytes ->
@@ -511,7 +570,7 @@ class LoopbackTest {
                                 when (event) {
                                     is PeerEvent.File -> side.exchange.handle(event)
                                     is PeerEvent.Delivered -> event.messageIds.forEach { side.delivered.send(it.toHex()) }
-                                    is PeerEvent.TextReceived -> Unit
+                                    is PeerEvent.TextReceived, is PeerEvent.Preferences -> Unit
                                 }
                             }
                         }
@@ -696,6 +755,84 @@ class LoopbackTest {
             assertEquals(next.id.toHex(), bob.delivered.receive())
             assertFalse(ann.spool.received(offer.id, offer.name).exists())
         }
+    }
+
+    @Test
+    fun filesTurnedOffAreRefused() = test {
+        withFiles { ann, bob ->
+            val moving = bob.prepare(big, "big.bin")
+            bob.exchange.offer(moving)
+            moving(ann)
+            ann.ledger.newOffers = OfferStatus.AWAITING
+            val waiting = bob.prepare(bytes, "waiting.bin")
+            bob.exchange.offer(waiting)
+            repeat(2) { ann.ledger.offers.receive() }
+            ann.ledger.newOffers = OfferStatus.FILES_OFF
+            ann.exchange.refuseFiles()
+            repeat(2) { assertEquals(FileExchange.FILES_OFF, bob.ledger.failures.receive()) }
+            assertFalse(ann.spool.partial(moving.id).exists())
+            assertFalse(ann.spool.received(moving.id, moving.name).exists())
+            // Anything new is refused too, and the session carries on.
+            bob.exchange.offer(bob.prepare(bytes, "next.bin"))
+            assertEquals(FileExchange.FILES_OFF, bob.ledger.failures.receive())
+            // On again.
+            ann.ledger.newOffers = OfferStatus.ACCEPTED
+            val last = bob.prepare(bytes, "last.bin")
+            bob.exchange.offer(last)
+            assertEquals(last.id.toHex(), bob.delivered.receive())
+        }
+    }
+
+    @Test
+    fun filesOnTheirWayCountAsSpaceUsed() = test {
+        withFiles { ann, bob ->
+            free = FileExchange.SPACE_MARGIN + 100
+            assertNotNull(ann.spool.reserve("a", 60))
+            assertNull(ann.spool.reserve("b", 60))
+            // The same file resuming on a new connection isn't counted twice.
+            val again = ann.spool.reserve("a", 60)
+            assertNotNull(again)
+            again!!.bytes = 10
+            ann.spool.release(again)
+            // The first of the two is still there.
+            assertNull(ann.spool.reserve("b", 60))
+            bob.exchange.offer(bob.prepare(bytes))
+            assertEquals("not enough space", ann.ledger.failures.receive())
+            assertEquals("not enough space on the other phone", bob.ledger.failures.receive())
+        }
+    }
+
+    @Test
+    fun aFileStopsWhenThePhoneFillsUp() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(big, "big.bin")
+            bob.exchange.offer(offer)
+            moving(ann)
+            free = 1024 // Something else took the space.
+            assertEquals("not enough space", ann.ledger.failures.receive())
+            assertEquals("not enough space on the other phone", bob.ledger.failures.receive())
+            assertFalse(ann.spool.partial(offer.id).exists())
+            // The room set aside for it is free again.
+            free = FileExchange.SPACE_MARGIN + bytes.size
+            val next = bob.prepare(bytes, "next.bin")
+            bob.exchange.offer(next)
+            assertEquals(next.id.toHex(), bob.delivered.receive())
+        }
+    }
+
+    @Test
+    fun allowanceLetsBurstsThroughAndThenSlowsDown() {
+        var now = 0L
+        val allowance = Allowance(burst = 100_000, perSecond = 1_000, nowMs = { now })
+        // Row costs included: 10 KB each.
+        repeat(10) { assertEquals(0L, allowance.use(10_000 - 1024)) }
+        assertEquals(10_001L, allowance.use(10_000 - 1024))
+        now += 10_000
+        assertEquals(2_025L, allowance.use(1_000))
+        // It fills up again, but never beyond the burst.
+        now += 1_000_000
+        repeat(10) { assertEquals(0L, allowance.use(10_000 - 1024)) }
+        assertTrue(allowance.use(0) > 0)
     }
 
     @Test

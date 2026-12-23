@@ -93,6 +93,7 @@ class HostPeer {
                         files.delivered(event.messageIds)
                     }
                     is PeerEvent.File -> files.exchange.handle(event)
+                    is PeerEvent.Preferences -> note("the phone ${if (event.refusesFiles) "refuses" else "takes"} files")
                 }
             }
         } catch (e: IOException) {

@@ -101,6 +101,11 @@ Done:
   - Fixed: "Pair a phone" had no label for screen readers, nor did the menu's checkboxes say whether they were checked. Checked in the accessibility tree on an emulator, not by ear.
   - Release builds keep exception class names, so logs name them.
 - Connection hardening (2026-12-23): the keep-alive notices a silent peer even while a send is blocked, and one that talks but never reads; incoming connections are closed unread unless they arrive on Wi-Fi, Ethernet, a hotspot or loopback (`SocketFilter`, `LocalNetworks`); a bad answer at one address no longer stops the next being tried; message IDs must be 16 bytes, at most 64 per `Ack`. Checked between two API 37.1 emulators: mobile data (`eth0` there) refused, Wi-Fi and loopback answered, pairing and texts both ways over a hotspot at its real addresses.
+- Storage limits and file setting (2026-12-23):
+  - "Allow file transfers in" per peer, on by default. Off refuses every file, stops those under way and deletes their partial bytes; the other phone learns it from `Preferences` (no prologue bump) and greys out "Send a file". `FileState.REFUSED` is an incoming file that was awaiting an answer then, and asks again when files are back on. Database version 7 (`peers.allow_files_in`, `peers.refuses_files`).
+  - Space for files on their way is set aside (`FileSpool.reserve`), and texts aren't stored or acknowledged below 32 MiB free; `Allowance` slows a flooding peer.
+  - `KeyWrapper` turns the Keystore's `ProviderException` into `GeneralSecurityException`, and an unexpected exception no longer ends the listener or the app. `IdentityStore` keeps only the private key, written atomically, and won't replace a lost identity while phones are paired.
+  - Checked between two API 37.1 emulators: an upgrade from version 6; turning files off with one waiting, with 315 MB moving, and while disconnected; Retry afterwards; a text to a nearly full phone (kept waiting, warned, delivered once there was space).
 - Fuzzing (2026-12-22): `session_payloads` ran 15 minutes (121,950 runs, ASan) with no findings.
 - Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
 
