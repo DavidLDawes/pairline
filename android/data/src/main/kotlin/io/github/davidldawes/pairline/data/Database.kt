@@ -204,9 +204,11 @@ internal interface PairlineDao {
     )
     suspend fun decideFile(peer: ByteArray, messageId: ByteArray, state: Int, error: String?): Int
 
+    /** A file delivered already keeps its state, whatever the other phone says later. */
     @Query(
         "UPDATE messages SET file_state = :state, file_error = :error " +
-            "WHERE peer_key = :peer AND outgoing = :outgoing AND message_id = :messageId AND file_size IS NOT NULL",
+            "WHERE peer_key = :peer AND outgoing = :outgoing AND message_id = :messageId AND file_size IS NOT NULL " +
+            "AND file_state != ${FileState.DELETED} AND (outgoing = 0 OR delivered = 0)",
     )
     suspend fun setFileState(peer: ByteArray, outgoing: Boolean, messageId: ByteArray, state: Int, error: String?)
 
@@ -235,6 +237,27 @@ internal interface PairlineDao {
         return stored
     }
 
+    @Query(
+        "UPDATE messages SET file_state = ${FileState.DELETED}, file_error = NULL " +
+            "WHERE peer_key = :peer AND outgoing = :outgoing AND message_id = :messageId AND file_size IS NOT NULL",
+    )
+    suspend fun deleteFile(peer: ByteArray, outgoing: Boolean, messageId: ByteArray): Int
+
+    /** The sender deleted an incoming file; one already whole here is kept. */
+    @Query(
+        "UPDATE messages SET file_state = ${FileState.DELETED}, file_error = :reason " +
+            "WHERE peer_key = :peer AND outgoing = 0 AND message_id = :messageId AND file_size IS NOT NULL " +
+            "AND file_state IN (${FileState.PENDING}, ${FileState.AWAITING}, ${FileState.FAILED})",
+    )
+    suspend fun withdrawFile(peer: ByteArray, messageId: ByteArray, reason: String): Int
+
+    @Query(
+        "UPDATE messages SET file_state = ${FileState.PENDING}, file_error = NULL " +
+            "WHERE peer_key = :peer AND outgoing = 1 AND message_id = :messageId AND delivered = 0 " +
+            "AND file_state = ${FileState.FAILED}",
+    )
+    suspend fun retryFile(peer: ByteArray, messageId: ByteArray): Int
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun add(message: MessageEntity)
 
@@ -252,6 +275,9 @@ internal interface PairlineDao {
  * Where a file stands. [PENDING]: accepted, moving or waiting to. An outgoing
  * file that arrived is also [MessageEntity.delivered]. [AWAITING] and
  * [DECLINED] are for incoming files the user must accept (version 4).
+ * [DELETED]: its bytes are gone and the row stays, so a repeated offer is
+ * refused; an outgoing one is [MessageEntity.delivered] once the other phone
+ * has been told.
  */
 object FileState {
     const val PENDING = 0
@@ -259,6 +285,7 @@ object FileState {
     const val FAILED = 2
     const val AWAITING = 3
     const val DECLINED = 4
+    const val DELETED = 5
 }
 
 @Database(

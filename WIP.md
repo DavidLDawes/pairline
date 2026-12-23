@@ -25,15 +25,16 @@ block phone-to-phone traffic (`docs/design.md`, "Network quirks").
   "Network quirks").
 - Try the foreground service and notifications on the real phone, including
   a long transfer with the screen off and the lock-screen privacy.
-- Files: a failed send has no Retry yet; files can't be deleted; sent files
-  are kept as a second copy; images show no preview.
+- Files: sent files are kept as a second copy until the user deletes them.
+  Try Retry, Delete and image previews on a real phone, with camera photos.
+- The "Pair a phone" button's label is missing from `uiautomator` dumps on
+  Android 8 and 17, so check it with TalkBack.
 - Once, between emulators, the host stored a new pairing but the joiner did
   not, and the joiner's error had gone before it was read. Pairing again
   worked. Find out what the joiner saw (perhaps log pairing failures without
   secrets), and consider how a host learns the joiner gave up.
 - The `data` tests need a device, so CI doesn't run them. Consider an emulator
   job.
-- Run the new `session_payloads` fuzz target; it has only been compiled so far.
 - Scan a pairing code with a real phone's camera, between two real phones, in
   good and bad light. So far a real phone has only shown a code, to an emulator
   scanning through a PC webcam.

@@ -11,6 +11,15 @@ import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import io.github.davidldawes.pairline.data.FileState
+import io.github.davidldawes.pairline.net.FileExchange
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -85,6 +94,7 @@ fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: Snackbar
         saving = null
         if (line != null && target != null) model.saveFile(line, target)
     }
+    var deleting by rememberSaveable { mutableStateOf<Long?>(null) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.sendFile(peer, uri)
     }
@@ -139,8 +149,16 @@ fun ChatScreen(key: String, state: UiState, model: Messenger, snackbar: Snackbar
                         saving = it.id
                         saveAs.launch(it.body to it.file!!.mimeType)
                     },
+                    retry = { model.retryFile(peer, it) },
+                    delete = { deleting = it.id },
                 )
             }
+        }
+    }
+    lines.find { it.id == deleting }?.let { line ->
+        DeleteFileDialog(line, peer, onDismiss = { deleting = null }) {
+            deleting = null
+            model.deleteFile(peer, line)
         }
     }
 }
@@ -151,6 +169,8 @@ private fun Bubble(
     decide: (ChatLine, Boolean) -> Unit,
     open: (ChatLine) -> Unit,
     save: (ChatLine) -> Unit,
+    retry: (ChatLine) -> Unit,
+    delete: (ChatLine) -> Unit,
 ) = Row(
     Modifier.fillMaxWidth(),
     horizontalArrangement = if (line.mine) Arrangement.End else Arrangement.Start,
@@ -162,7 +182,7 @@ private fun Bubble(
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             val file = line.file
-            if (file == null) Text(line.body) else FileDetails(line, file, decide, open, save)
+            if (file == null) Text(line.body) else FileDetails(line, file, decide, open, save, retry, delete)
             Text(shortTime(line.sentAtMs, withDate = true) + status(line), style = MaterialTheme.typography.labelSmall)
         }
     }
@@ -175,7 +195,10 @@ private fun FileDetails(
     decide: (ChatLine, Boolean) -> Unit,
     open: (ChatLine) -> Unit,
     save: (ChatLine) -> Unit,
+    retry: (ChatLine) -> Unit,
+    delete: (ChatLine) -> Unit,
 ) {
+    ImagePreview(line, file, open)
     Text(line.body, fontWeight = FontWeight.Medium)
     Text(Formatter.formatShortFileSize(LocalContext.current, file.size), style = MaterialTheme.typography.bodySmall)
     file.progress?.let { done ->
@@ -189,17 +212,70 @@ private fun FileDetails(
             TextButton(onClick = { decide(line, true) }) { Text("Accept") }
             TextButton(onClick = { decide(line, false) }) { Text("Decline") }
         }
-    } else if (file.path != null) {
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(onClick = { open(line) }) { Text("Open") }
-            TextButton(onClick = { save(line) }) { Text("Save") }
+    } else if (file.state != FileState.DELETED) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (file.path != null) {
+                TextButton(onClick = { open(line) }) { Text("Open") }
+                TextButton(onClick = { save(line) }) { Text("Save") }
+            }
+            if (canRetry(line, file)) TextButton(onClick = { retry(line) }) { Text("Retry") }
+            TextButton(onClick = { delete(line) }) { Text("Delete") }
         }
     }
+}
+
+/** A failed send can be tried again, unless the other phone's user turned it down. */
+private fun canRetry(line: ChatLine, file: FileLine) =
+    line.mine && file.state == FileState.FAILED && file.error != FileExchange.DECLINED && file.error != FileExchange.DELETED
+
+/** A small picture of a whole image file; tapping it opens the file. Nothing if it can't be shown. */
+@Composable
+private fun ImagePreview(line: ChatLine, file: FileLine, open: (ChatLine) -> Unit) {
+    val path = file.path ?: return
+    if (!file.mimeType.startsWith("image/") || file.size > Thumbnails.MAX_BYTES) return
+    val maxPx = with(LocalDensity.current) { PREVIEW_SIZE.roundToPx() }
+    val picture by produceState(Thumbnails.cached(path, maxPx), path, maxPx) {
+        if (value == null) value = withContext(Dispatchers.IO) {
+            // A malformed file from the other phone must not take the app down.
+            runCatching { Thumbnails.load(path, maxPx) }.getOrNull()
+        }
+    }
+    picture?.let {
+        Image(
+            it,
+            contentDescription = "Picture: ${line.body}",
+            modifier = Modifier.padding(bottom = 4.dp).clip(RoundedCornerShape(8.dp)).clickable { open(line) },
+        )
+    }
+}
+
+private val PREVIEW_SIZE = 240.dp
+
+@Composable
+private fun DeleteFileDialog(line: ChatLine, peer: PeerRow, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    val file = line.file ?: return
+    val moving = if (line.mine) !line.delivered && file.state != FileState.FAILED else file.state == FileState.PENDING
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Delete ${line.body}?") },
+        text = {
+            Text(
+                when {
+                    !moving -> "This deletes the file on this phone. ${peer.name} keeps its copy, if it has one."
+                    line.mine -> "This deletes the file on this phone, and ${peer.name} won't get it."
+                    else -> "This deletes what arrived of it, and the rest won't be sent."
+                },
+            )
+        },
+        confirmButton = { TextButton(onClick = onConfirm) { Text("Delete") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 private fun status(line: ChatLine): String {
     val file = line.file
     return when {
+        file?.state == FileState.DELETED -> " · ${file.error ?: "Deleted"}"
         file?.state == FileState.FAILED -> if (line.mine) " · Not sent: ${file.error}" else " · Failed: ${file.error}"
         file?.state == FileState.AWAITING -> " · Accept this file?"
         file?.state == FileState.DECLINED -> " · Declined"

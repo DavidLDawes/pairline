@@ -123,7 +123,11 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
     /** The latest texts with every peer, oldest first. */
     fun messages(limit: Int): Flow<List<StoredMessage>> = query { dao -> dao.latestMessages(limit).map(::toStoredList) }
 
-    /** Texts and files [peer] hasn't acknowledged, oldest first, updated as they change. Failed files are left out. */
+    /**
+     * Texts and files [peer] hasn't acknowledged, oldest first, updated as they
+     * change. Failed files are left out; deleted ones stay until the other
+     * phone has been told.
+     */
     fun outbox(peer: ByteArray): Flow<List<StoredMessage>> = query { dao -> dao.outbox(peer).map(::toStoredList) }
 
     /** Queue a text for [peer]; it leaves the outbox once [markDelivered]. */
@@ -203,6 +207,21 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
     /** A file can't be transferred; an outgoing one leaves the outbox. */
     suspend fun fileFailed(peer: ByteArray, messageId: ByteArray, outgoing: Boolean, reason: String) =
         run { it.setFileState(peer, outgoing, messageId, FileState.FAILED, reason) }
+
+    /**
+     * The user deleted a file; the caller deletes its bytes. An outgoing one not
+     * yet delivered stays in the outbox until [markDelivered], so the other
+     * phone can be told. False if there was no such file.
+     */
+    suspend fun deleteFile(peer: ByteArray, messageId: ByteArray, outgoing: Boolean): Boolean =
+        run { it.deleteFile(peer, outgoing, messageId) > 0 }
+
+    /** The sender deleted an incoming file before it was whole here. */
+    suspend fun fileWithdrawn(peer: ByteArray, messageId: ByteArray, reason: String) =
+        run { it.withdrawFile(peer, messageId, reason) }
+
+    /** Offer a failed outgoing file again: it goes back into the outbox. False if it hadn't failed. */
+    suspend fun retryFile(peer: ByteArray, messageId: ByteArray): Boolean = run { it.retryFile(peer, messageId) > 0 }
 
     /** An outgoing file, or text, by its ID. */
     suspend fun outgoing(peer: ByteArray, messageId: ByteArray): StoredMessage? =

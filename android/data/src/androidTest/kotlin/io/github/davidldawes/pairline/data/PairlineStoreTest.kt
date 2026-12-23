@@ -237,6 +237,63 @@ class PairlineStoreTest {
     }
 
     @Test
+    fun retryingAndDeletingFiles() = runBlocking {
+        store.savePeer(bob, secret, "Bob")
+        val hash = ByteArray(32) { 6 }
+        suspend fun state(outgoing: Boolean, n: Int) =
+            store.messagesWith(bob, 20).first().single { it.outgoing == outgoing && it.messageId.contentEquals(id(n)) }.file!!
+
+        // Retry puts a failed file back in the outbox; only a failed one.
+        store.queueFile(bob, id(1), "a.bin", 10, "application/octet-stream", hash, 1)
+        assertFalse(store.retryFile(bob, id(1)))
+        store.fileFailed(bob, id(1), outgoing = true, reason = "not enough space")
+        assertEquals(emptyList<String>(), store.outbox(bob).first().map { it.body })
+        assertTrue(store.retryFile(bob, id(1)))
+        assertEquals(FileState.PENDING, state(true, 1).state)
+        assertNull(state(true, 1).error)
+        assertEquals(listOf("a.bin"), store.outbox(bob).first().map { it.body })
+
+        // A delivered file keeps its state whatever the other phone says later.
+        store.markDelivered(bob, listOf(id(1)))
+        store.fileFailed(bob, id(1), outgoing = true, reason = "deleted on the other phone")
+        assertEquals(FileState.PENDING, state(true, 1).state)
+        assertFalse(store.retryFile(bob, id(1)))
+
+        // Deleting one not yet delivered keeps it in the outbox until the other phone is told.
+        store.queueFile(bob, id(2), "b.bin", 10, "application/octet-stream", hash, 2)
+        assertTrue(store.deleteFile(bob, id(2), outgoing = true))
+        assertEquals(FileState.DELETED, state(true, 2).state)
+        assertEquals(listOf("b.bin"), store.outbox(bob).first().map { it.body })
+        store.fileFailed(bob, id(2), outgoing = true, reason = "declined")
+        assertEquals(FileState.DELETED, state(true, 2).state)
+        store.markDelivered(bob, listOf(id(2)))
+        assertEquals(emptyList<String>(), store.outbox(bob).first().map { it.body })
+
+        // Incoming: a deleted file stays deleted when offered again.
+        store.setAutoAcceptFiles(bob, true)
+        store.offeredFile(bob, id(3), "c.bin", 10, "application/octet-stream", hash, 3)
+        assertTrue(store.deleteFile(bob, id(3), outgoing = false))
+        assertEquals(FileState.DELETED, store.offeredFile(bob, id(3), "c.bin", 10, "application/octet-stream", hash, 3).file!!.state)
+        store.fileArrived(bob, id(3))
+        assertEquals(FileState.DELETED, state(false, 3).state)
+
+        // The sender withdrawing one: only while it isn't whole here.
+        store.offeredFile(bob, id(4), "d.bin", 10, "application/octet-stream", hash, 4)
+        store.offeredFile(bob, id(5), "e.bin", 10, "application/octet-stream", hash, 5)
+        store.fileArrived(bob, id(5))
+        store.fileWithdrawn(bob, id(4), "Deleted by the sender")
+        store.fileWithdrawn(bob, id(5), "Deleted by the sender")
+        assertEquals(FileState.DELETED, state(false, 4).state)
+        assertEquals("Deleted by the sender", state(false, 4).error)
+        assertEquals(FileState.DONE, state(false, 5).state)
+
+        // Texts aren't files.
+        store.addReceived(bob, id(6), "hello", 6)
+        assertFalse(store.deleteFile(bob, id(6), outgoing = false))
+        assertFalse(store.deleteFile(bob, id(9), outgoing = true))
+    }
+
+    @Test
     fun nothingReadableOnDisk() = runBlocking {
         store.savePeer(ann, secret, "Ann Plaintext")
         store.queue(ann, id(1), "a secret message", 1)

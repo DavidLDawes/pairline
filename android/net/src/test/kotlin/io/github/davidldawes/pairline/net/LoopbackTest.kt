@@ -301,6 +301,7 @@ class LoopbackTest {
         val outgoing = ConcurrentHashMap<String, FileOffer>()
         val failures = Channel<String>(Channel.UNLIMITED)
         val offers = Channel<String>(Channel.UNLIMITED)
+        val withdrawals = Channel<String>(Channel.UNLIMITED)
 
         /** Status for new offers. */
         var newOffers = OfferStatus.ACCEPTED
@@ -319,6 +320,14 @@ class LoopbackTest {
         }
 
         override suspend fun outgoing(peer: ByteArray, id: ByteArray) = outgoing[id.toHex()]
+
+        override suspend fun withdrawn(peer: ByteArray, id: ByteArray) {
+            // As the app does: only a file not yet whole.
+            val s = incoming[id.toHex()] ?: return
+            if (s.status == OfferStatus.COMPLETE) return
+            incoming[id.toHex()] = StoredIncoming(s.size, s.hash, OfferStatus.DELETED)
+            withdrawals.send(id.toHex())
+        }
     }
 
     private class Side(val spool: FileSpool, val ledger: Ledger = Ledger()) {
@@ -466,6 +475,69 @@ class LoopbackTest {
             assertFalse(ann.spool.received(first.id, first.name).exists())
             assertFalse(bob.spool.sent(first.id, first.name).exists())
             assertTrue(bob.spool.sent(second.id, second.name).exists())
+        }
+    }
+
+    /** Wait until [side] has moved some of a file, then a little more. */
+    private suspend fun moving(side: Side) {
+        while (side.progress.isEmpty()) delay(2)
+    }
+
+    private val big = ByteArray(24 * 1024 * 1024).also(Random(8)::nextBytes)
+
+    @Test
+    fun senderDeletingAFileStopsIt() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(big, "big.bin")
+            bob.exchange.offer(offer)
+            moving(bob)
+            bob.exchange.withdraw(offer.id)
+            assertEquals(offer.id.toHex(), ann.ledger.withdrawals.receive())
+            assertEquals(OfferStatus.DELETED, ann.ledger.incoming.getValue(offer.id.toHex()).status)
+            // Stopped between chunks, so the session carries on.
+            val next = bob.prepare(bytes, "next.bin")
+            bob.exchange.offer(next)
+            assertEquals(next.id.toHex(), bob.delivered.receive())
+            assertFalse(ann.spool.received(offer.id, offer.name).exists())
+            assertFalse(ann.spool.partial(offer.id).exists())
+            assertTrue(bob.progress.max() < big.size)
+        }
+    }
+
+    @Test
+    fun senderDeletingAWaitingFileWithdrawsIt() = test {
+        withFiles { ann, bob ->
+            ann.ledger.newOffers = OfferStatus.AWAITING
+            val offer = bob.prepare(bytes)
+            bob.exchange.offer(offer)
+            assertEquals(offer.id.toHex(), ann.ledger.offers.receive())
+            bob.exchange.withdraw(offer.id)
+            assertEquals(offer.id.toHex(), ann.ledger.withdrawals.receive())
+            // Accepting it now asks for nothing.
+            ann.exchange.approved(offer.id)
+            delay(300)
+            assertTrue(bob.progress.isEmpty())
+        }
+    }
+
+    @Test
+    fun receiverDeletingAFileStopsItAndRefusesItAgain() = test {
+        withFiles { ann, bob ->
+            val offer = bob.prepare(big, "big.bin")
+            bob.exchange.offer(offer)
+            moving(ann)
+            ann.ledger.incoming[offer.id.toHex()] = StoredIncoming(offer.size, offer.hash, OfferStatus.DELETED)
+            ann.exchange.withdraw(offer.id)
+            assertEquals(FileExchange.DELETED, bob.ledger.failures.receive())
+            assertFalse(ann.spool.partial(offer.id).exists())
+            // Offered again, as after a lost message: refused again.
+            bob.ledger.outgoing[offer.id.toHex()] = offer
+            bob.exchange.offer(offer)
+            assertEquals(FileExchange.DELETED, bob.ledger.failures.receive())
+            val next = bob.prepare(bytes, "next.bin")
+            bob.exchange.offer(next)
+            assertEquals(next.id.toHex(), bob.delivered.receive())
+            assertFalse(ann.spool.received(offer.id, offer.name).exists())
         }
     }
 
