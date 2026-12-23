@@ -160,6 +160,7 @@ The biggest platform constraint is Android 17's local-network permission. Apps t
 | `POST_NOTIFICATIONS` (runtime) | Notification for the foreground service and incoming messages | Android 13+ (API 33); granted automatically below | After first pairing |
 | `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE` | Sockets; know when Wi-Fi changes | All versions | Install time |
 | `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_REMOTE_MESSAGING` | Keep connections and transfers alive in the background | All versions; service types mandatory from Android 14 (API 34) | Install time |
+| `WAKE_LOCK` | Stay connected with the screen off | All versions | Install time |
 | `NEARBY_WIFI_DEVICES` (runtime, NEARBY_DEVICES group) | Start a hotspot | Android 13+; below that `ACCESS_FINE_LOCATION`, with location turned on | When the user picks Use my hotspot; Android 17 has granted it already with `ACCESS_LOCAL_NETWORK` |
 | `CHANGE_WIFI_STATE`, `CHANGE_NETWORK_STATE` | Start a hotspot; join one | All versions | Install time |
 
@@ -169,6 +170,7 @@ NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off conne
 
 - Listen and advertise only while the app is in the foreground. This is the simplest battery and privacy story.
 - While any peer is connected, `MessagingService` runs as a foreground service, so connections, transfers and incoming texts carry on with the app in the background. It is started while the app is on screen (Android forbids starting one from the background) and stops itself when the last connection closes. Its notification names who is connected and has a Disconnect action. The type is `remoteMessaging` (no runtime prerequisites, no time limit); Android's docs steer messaging apps to it rather than `connectedDevice`. Connections don't survive the process, so it isn't restarted if killed.
+- The service alone isn't enough on every phone: Motorola's `moto_freezer` freezes the app about 25 s after the screen goes off, foreground service or not, and Android then closes its sockets. A battery-optimisation exemption doesn't stop it; a partial wake lock does. So the service holds one while a file is moving, or while a connected peer has **Stay connected when locked** on (per peer, in the chat's menu, on by default). On a moto g (2026) that cost about 1–2% of the battery per hour, against about 0.9% in deep sleep (one run each, roughly measured). It costs nothing while no phone is connected.
 - Stop the listener and NSD registration on `onStop`; open connections stay up in the service. A phone in the background is therefore not found, and can't be reached, until its app is opened again.
 - Texts and files arriving while their chat isn't on screen raise a notification, one per peer. On a locked phone that hides sensitive content, it says only "New message".
 
@@ -177,7 +179,8 @@ NSD's system picker (`FLAG_SHOW_PICKER`) avoids the permission for one-off conne
 - **Client isolation** on guest, hotel and many office networks blocks phone-to-phone traffic. The pairing screen always offers **Use my hotspot**, and a joiner that can't reach the host is pointed to it. A starts a `LocalOnlyHotspot`, and the QR also carries its name, password and A's session port. B joins it with `WifiNetworkSpecifier` (Android 10+, for this app only, after a system prompt); on Android 8 and 9, which lack that, the user joins it in Settings. The hotspot stays on after pairing so the phones can talk, until the user taps Stop (or Leave on B); an attempt that comes to nothing stops it.
   - Android picks a new name and password each time, so meeting again means scanning again. Paired phones do the same as new ones: pairing again keeps the chat and replaces the pair secret.
   - Android doesn't say which address the hotspot has. It is the private IPv4 address on an interface that no joined network uses; Android 17 also lists the hotspot as a network, marked local.
-  - Many phones leave their own Wi-Fi while they run or join a hotspot, which drops sessions there until it ends.
+  - Many phones leave their own Wi-Fi while they run or join a hotspot, which drops sessions there until it ends. A moto g (2026) does as host, keeping mobile data, and is back on its Wi-Fi about 20 s after Stop.
+  - Discovery over the hotspot worked between emulators but not between a moto g and a PC, for reasons not yet known. Pairing over it doesn't need discovery.
 - **Several networks:** outgoing connections (sessions and pairing) are bound to a Wi-Fi or Ethernet `Network` (`Network.bindSocket`, in `LocalNetworks`), preferring the one with a route to the address, so traffic never leaks to mobile data; with neither, connecting fails with "this phone isn't on Wi-Fi". Still to do: detect VPNs that capture LAN traffic and tell the user.
 - **Addresses change:** the QR lists all current addresses (IPv4 and IPv6 non-link-local); reconnects always rediscover via NSD, never reuse stored IPs.
 - **NSD reliability** varies by vendor. Add a manual retry, and fall back to scanning a fresh QR, which carries the address.
@@ -332,7 +335,7 @@ The main risks are unaudited crypto crates and Wi-Fi networks that block phone-t
 5. NSD discovery with rotating tags; `IKpsk2` reconnects. *(Done: checked between a real phone and a computer standing in for a second phone, including a tag rotation; not yet between two phones. Wire details are in protocol.md.)*
 6. Messaging UI, outbox and acks. *(Done.)*
 7. File transfer with resume. *(Done.)*
-8. Hotspot fallback, foreground service. *(Done; the hotspot checked between emulators, not yet on real phones.)*
+8. Hotspot fallback, foreground service. *(Done; the hotspot checked with one real phone hosting, not yet with two.)*
 9. External security review, then beta.
 
 Phases 2–4 follow the roadmap above. Each ends with its own security review before release.

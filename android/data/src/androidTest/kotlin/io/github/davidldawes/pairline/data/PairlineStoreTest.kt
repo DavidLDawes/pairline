@@ -222,10 +222,13 @@ class PairlineStoreTest {
         assertEquals("b.pdf", store.incoming(bob, id(6))!!.body)
         assertNull(store.incoming(bob, id(1)))
         store.addReceived(bob, id(8), "the files", 8)
-        // Pairing again keeps the setting.
+        // Pairing again keeps the settings.
+        assertTrue(store.conversations().first().single().stayConnected)
         store.setAutoAcceptFiles(bob, true)
+        store.setStayConnected(bob, false)
         store.savePeer(bob, secret, "Bob")
         assertTrue(store.conversations().first().single().autoAcceptFiles)
+        assertFalse(store.conversations().first().single().stayConnected)
         store.offeredFile(bob, id(9), "c.mp3", 9, "audio/mpeg", hash, 9)
         store.addReceived(bob, id(10), "last", 10)
 

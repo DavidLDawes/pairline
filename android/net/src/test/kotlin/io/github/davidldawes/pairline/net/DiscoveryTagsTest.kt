@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -46,6 +47,15 @@ class DiscoveryTagsTest {
         for (w in 99L..101L) assertArrayEquals(ann, bobSees.match(advertised(annTags(w))))
         assertNull(bobSees.match(advertised(annTags(98))))
         assertNull(bobSees.match(advertised(annTags(102))))
+    }
+
+    @Test
+    fun tagsChangeOnlyWithTheWindowOrThePairings() {
+        assertTrue(annTags(100).sameAs(annTags(100)))
+        assertFalse(annTags(100).sameAs(annTags(101)))
+        assertFalse(annTags(100).sameAs(DiscoveryTags.build(ann, emptyList(), 100)))
+        // Pairing again replaces the secret.
+        assertFalse(annTags(100).sameAs(DiscoveryTags.build(ann, listOf(PeerSecret(bob, ByteArray(32) { 9 })), 100)))
     }
 
     @Test

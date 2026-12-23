@@ -39,6 +39,8 @@ class Conversation(
     val unread: Int,
     /** Files from this peer are accepted without asking. */
     val autoAcceptFiles: Boolean,
+    /** Keep this phone awake while this peer is connected. */
+    val stayConnected: Boolean,
     /** The other phone deleted the pairing: the chat can be read, but not continued without pairing again. */
     val unpaired: Boolean,
 )
@@ -107,7 +109,7 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
             rows.map {
                 Conversation(
                     it.publicKey, it.displayName, it.lastBody, it.lastOutgoing == true, it.lastAtMs,
-                    it.lastFile == true, it.unread, it.autoAcceptFiles, it.unpaired,
+                    it.lastFile == true, it.unread, it.autoAcceptFiles, it.stayConnected, it.unpaired,
                 )
             }
         }
@@ -178,6 +180,9 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
 
     /** Accept files from [peer] without asking, or ask each time. */
     suspend fun setAutoAcceptFiles(peer: ByteArray, on: Boolean) = run { it.setAutoAcceptFiles(peer, on) }
+
+    /** Keep this phone awake while this peer is connected, or not. */
+    suspend fun setStayConnected(peer: ByteArray, on: Boolean) = run { it.setStayConnected(peer, on) }
 
     /**
      * The user accepts or declines a file awaiting an answer. False if it

@@ -54,6 +54,7 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.security.GeneralSecurityException
 import android.content.Context
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -73,6 +74,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.withContext
 
 /**
@@ -91,6 +93,8 @@ data class PeerRow(
     val unread: Int = 0,
     /** Files from this phone are accepted without asking. */
     val autoAcceptFiles: Boolean = false,
+    /** Stay connected to this phone while this one is locked, at some cost in battery. */
+    val stayConnected: Boolean = true,
     /** The name to offer when renaming: [name] without a device ID added to tell two apart. */
     val plainName: String = name,
     /** That phone deleted the pairing; the chat can be read but not continued. */
@@ -203,6 +207,7 @@ class Messenger private constructor(private val application: Application) {
 
     /** Bytes moved so far of each file moving now, by hex ID. */
     private val progress = MutableStateFlow<Map<String, Long>>(emptyMap())
+    private val progressAt = ConcurrentHashMap<String, Long>()
     private val ledger = Ledger()
 
     val notifications = Notifications(application)
@@ -275,7 +280,7 @@ class Messenger private constructor(private val application: Application) {
                     val name = if (it.displayName in shared) "${it.displayName} ($id)" else it.displayName
                     PeerRow(
                         it.publicKey.toHex(), name, id, it.lastBody, it.lastOutgoing, it.lastAtMs, it.lastFile,
-                        it.unread, it.autoAcceptFiles, it.displayName, it.unpaired,
+                        it.unread, it.autoAcceptFiles, it.stayConnected, it.displayName, it.unpaired,
                     )
                 }
                 _state.update { it.copy(peers = peers, peersLoaded = true) }
@@ -325,9 +330,9 @@ class Messenger private constructor(private val application: Application) {
     }
 
     /** Tell the user about something new from [peer], unless its chat is on screen. */
-    private fun announce(peer: ByteArray, line: String) {
+    private suspend fun announce(peer: ByteArray, line: String) = withContext(Dispatchers.Main.immediate) {
         val key = peer.toHex()
-        if (onScreen && openChat == key) return
+        if (onScreen && openChat == key) return@withContext
         val name = state.value.peers.find { it.key == key }?.name ?: "A paired phone"
         notifications.message(key, name, line)
     }
@@ -358,7 +363,9 @@ class Messenger private constructor(private val application: Application) {
 
     private suspend fun discover(port: Int) {
         val own = device.publicKey()
-        // New tags every window, and whenever a peer is added or changed.
+        // New tags every window, and whenever a pairing is added, replaced or
+        // ended. The peers table changes for other reasons too, such as reading
+        // a chat; advertising anew then would show that activity to the network.
         val tags = combine(store.peers(), discoveryWindows()) { _, window -> window }.map { window ->
             val peers = store.peerSecrets()
             try {
@@ -366,7 +373,7 @@ class Messenger private constructor(private val application: Application) {
             } finally {
                 peers.forEach { it.pairSecret.fill(0) }
             }
-        }
+        }.distinctUntilChanged { a, b -> a.sameAs(b) }
         discovery.run(port, tags, ::onNearby)
     }
 
@@ -785,6 +792,20 @@ class Messenger private constructor(private val application: Application) {
         store.setAutoAcceptFiles(peer.key.hexToBytes(), on)
     }
 
+    fun setStayConnected(peer: PeerRow, on: Boolean) = attempt("Could not change the setting") {
+        store.setStayConnected(peer.key.hexToBytes(), on)
+    }
+
+    /**
+     * Whether [MessagingService] should keep the phone awake: while a peer set
+     * to stay connected is, or a file is moving. A foreground service isn't
+     * enough everywhere: Motorola freezes an app some 25 s after the screen
+     * goes off unless it holds a wake lock, and that ends its connections.
+     */
+    val keepAwake: Flow<Boolean> = combine(state, progress) { now, moving ->
+        moving.isNotEmpty() || now.peers.any { it.stayConnected && it.key in now.connected }
+    }.distinctUntilChanged()
+
     /**
      * Answer an incoming file. If [peer] is connected, the answer goes now;
      * otherwise when it next offers the file.
@@ -796,12 +817,15 @@ class Messenger private constructor(private val application: Application) {
         if (accept) files.approved(id) else files.declined(id)
     }
 
-    /** Report progress about every half megabyte, not every chunk. */
+    /** Report progress a few times a second, not for every chunk: each report redraws the chat. Any thread. */
     private fun onProgress(id: String, bytes: Long?) {
-        val last = progress.value[id]
-        when {
-            bytes == null -> progress.update { it - id }
-            last == null || bytes - last >= PROGRESS_STEP || bytes < last -> progress.update { it + (id to bytes) }
+        val now = SystemClock.elapsedRealtime()
+        if (bytes == null) {
+            progressAt.remove(id)
+            progress.update { it - id }
+        } else if (now - (progressAt[id] ?: -PROGRESS_MS) >= PROGRESS_MS) {
+            progressAt[id] = now
+            progress.update { it + (id to bytes) }
         }
     }
 
@@ -971,19 +995,23 @@ class Messenger private constructor(private val application: Application) {
         scope.launch {
             try {
                 coroutineScope {
-                    val files = FileExchange(connection, spool, ledger, this, ::onProgress)
+                    // Messages and file chunks are handled off the main thread:
+                    // each chunk crossing it slows transfers and the screen.
+                    val files = FileExchange(connection, spool, ledger, this + Dispatchers.Default, ::onProgress)
                     exchanges[key] = files
                     launch { sendOutbox(connection, files) }
                     try {
-                        connection.run { event ->
-                            // A text is acknowledged once this returns, so store it first.
-                            when (event) {
-                                is PeerEvent.TextReceived -> {
-                                    val new = store.addReceived(connection.peerStatic, event.messageId, event.body, event.sentAtMs)
-                                    if (new) announce(connection.peerStatic, event.body)
+                        withContext(Dispatchers.Default) {
+                            connection.run { event ->
+                                // A text is acknowledged once this returns, so store it first.
+                                when (event) {
+                                    is PeerEvent.TextReceived -> {
+                                        val new = store.addReceived(connection.peerStatic, event.messageId, event.body, event.sentAtMs)
+                                        if (new) announce(connection.peerStatic, event.body)
+                                    }
+                                    is PeerEvent.Delivered -> store.markDelivered(connection.peerStatic, event.messageIds)
+                                    is PeerEvent.File -> files.handle(event)
                                 }
-                                is PeerEvent.Delivered -> store.markDelivered(connection.peerStatic, event.messageIds)
-                                is PeerEvent.File -> files.handle(event)
                             }
                         }
                     } finally {
@@ -1120,7 +1148,7 @@ class Messenger private constructor(private val application: Application) {
         /** What a MIME type from the other phone must look like to be kept. */
         private val MIME_TYPE = Regex("[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}", RegexOption.IGNORE_CASE)
 
-        private const val PROGRESS_STEP = 512L * 1024
+        private const val PROGRESS_MS = 250L
 
         /** Texts a chat shows, newest last. Older ones stay stored. */
         private const val SHOWN_MESSAGES = 500

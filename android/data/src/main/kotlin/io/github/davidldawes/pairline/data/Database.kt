@@ -32,6 +32,8 @@ internal class PeerEntity(
     @ColumnInfo(name = "nickname") val nickname: String? = null,
     /** The other phone deleted the pairing and [pairSecret] is wiped; added in version 5. */
     @ColumnInfo(name = "unpaired", defaultValue = "0") val unpaired: Boolean = false,
+    /** Keep this phone awake while this peer is connected; added in version 6. */
+    @ColumnInfo(name = "stay_connected", defaultValue = "1") val stayConnected: Boolean = true,
 )
 
 /**
@@ -85,6 +87,7 @@ internal class ConversationRow(
     @ColumnInfo(name = "last_file") val lastFile: Boolean?,
     val unread: Int,
     @ColumnInfo(name = "auto_accept_files") val autoAcceptFiles: Boolean,
+    @ColumnInfo(name = "stay_connected") val stayConnected: Boolean,
     val unpaired: Boolean,
 )
 
@@ -110,7 +113,7 @@ internal interface PairlineDao {
 
     /** Newest conversation first; peers with no texts last, oldest pairing first. */
     @Query(
-        "SELECT p.public_key, COALESCE(p.nickname, p.display_name) AS display_name, p.auto_accept_files, p.unpaired, m.body AS last_body, m.outgoing AS last_outgoing, " +
+        "SELECT p.public_key, COALESCE(p.nickname, p.display_name) AS display_name, p.auto_accept_files, p.stay_connected, p.unpaired, m.body AS last_body, m.outgoing AS last_outgoing, " +
             "m.sent_at_ms AS last_at, m.file_size IS NOT NULL AS last_file, (SELECT COUNT(*) FROM messages u WHERE u.peer_key = p.public_key " +
             "AND u.outgoing = 0 AND u.id > p.last_read_id) AS unread FROM peers p " +
             "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages x WHERE x.peer_key = p.public_key) " +
@@ -199,6 +202,9 @@ internal interface PairlineDao {
 
     @Query("UPDATE peers SET auto_accept_files = :on WHERE public_key = :peer")
     suspend fun setAutoAcceptFiles(peer: ByteArray, on: Boolean)
+
+    @Query("UPDATE peers SET stay_connected = :on WHERE public_key = :peer")
+    suspend fun setStayConnected(peer: ByteArray, on: Boolean)
 
     /** The user's answer to an incoming file; only a file still awaiting one changes. */
     @Query(
@@ -293,12 +299,13 @@ object FileState {
 
 @Database(
     entities = [PeerEntity::class, MessageEntity::class],
-    version = 5,
+    version = 6,
     autoMigrations = [
         AutoMigration(from = 1, to = 2, spec = MarkExistingRead::class),
         AutoMigration(from = 2, to = 3),
         AutoMigration(from = 3, to = 4),
         AutoMigration(from = 4, to = 5),
+        AutoMigration(from = 5, to = 6),
     ],
 )
 internal abstract class PairlineDatabase : RoomDatabase() {

@@ -33,6 +33,10 @@ class DiscoveryTags private constructor(
         }
     }
 
+    /** Built for the same window, phone and pairings, so advertising again would change nothing. */
+    fun sameAs(other: DiscoveryTags): Boolean =
+        window == other.window && published == other.published && expected.keys == other.expected.keys
+
     companion object {
         const val SERVICE_TYPE = "_pairline._tcp"
 
