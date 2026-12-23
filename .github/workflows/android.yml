@@ -51,7 +51,7 @@ jobs:
       # The net tests run on the host, over real sockets and the real core.
       - name: Test, lint and build both flavours
         working-directory: android
-        run: ./gradlew --no-daemon :net:testDebugUnitTest :app:testPlayDebugUnitTest :app:lintPlayDebug :data:lintDebug :net:lintDebug assemblePlayDebug assembleFossDebug
+        run: ./gradlew --no-daemon :net:testDebugUnitTest :app:testPlayDebugUnitTest :app:lintPlayDebug :core-bindings:lintDebug :data:lintDebug :net:lintDebug assemblePlayDebug assembleFossDebug
 
       - uses: actions/upload-artifact@v7
         with:
