@@ -22,6 +22,7 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 p2p-core = { version = "0.1.0", path = "../p2p-core" }
+p2p-net = { version = "0.1.0", path = "../p2p-net" }
 thiserror = "2.0.21"
 uniffi = "0.33.0"
 zeroize = "1.9.2"

@@ -13,39 +13,32 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 
 /**
- * A TCP connection carrying length-prefixed frames (see docs/protocol.md).
+ * A connection carrying length-prefixed frames (see docs/protocol.md).
  *
  * Bytes are framed and reassembled by the Rust core; this class only moves
  * them. One coroutine should own [receive]; [send] is safe from any one other
  * coroutine at a time. Cancelling either one closes the connection, because
  * that is the only way to interrupt blocking socket I/O.
  */
-class FramedConnection(private val socket: Socket) : Closeable {
-    private val input = socket.getInputStream()
-    private val output = socket.getOutputStream()
+class FramedConnection internal constructor(private val link: Link) : Closeable {
     private val decoder = FrameDecoder()
 
     /** The IP addresses at each end. */
-    val localAddress: String? get() = socket.localAddress?.hostAddress
-    val remoteAddress: String? get() = socket.inetAddress?.hostAddress
+    val localAddress: String? get() = link.localAddress
+    val remoteAddress: String? get() = link.remoteAddress
 
-    // About one full frame per read: each read is a call into the Rust decoder.
-    private val buffer = ByteArray(64 * 1024)
+    /** How packets travel now, on the internet; null on the local network. */
+    val route: String? get() = link.route
 
     suspend fun send(payload: ByteArray) {
-        blockingIo(socket) {
-            output.write(encodeFrame(payload))
-            output.flush()
-        }
+        blockingIo(link) { link.write(encodeFrame(payload)) }
     }
 
     /** Next frame payload; throws [IOException] when the peer closes. */
-    suspend fun receive(): ByteArray = blockingIo(socket) {
+    suspend fun receive(): ByteArray = blockingIo(link) {
         var frame = decoder.nextFrame()
         while (frame == null) {
-            val n = input.read(buffer)
-            if (n < 0) throw IOException("connection closed")
-            decoder.push(buffer.copyOf(n))
+            decoder.push(link.read() ?: throw IOException("connection closed"))
             frame = decoder.nextFrame()
         }
         frame
@@ -55,22 +48,21 @@ class FramedConnection(private val socket: Socket) : Closeable {
      * Stop sending: the peer reads everything sent so far, then the end of
      * the stream. Receiving goes on.
      */
-    suspend fun shutdownOutput() = blockingIo(socket) { socket.shutdownOutput() }
+    suspend fun shutdownOutput() = blockingIo(link) { link.shutdownOutput() }
 
     /**
      * Read and discard until the peer closes. Only while nothing else reads:
      * closing with unread data makes TCP reset the connection instead of
      * ending it, and a reset can make the peer drop what it hasn't read yet.
      */
-    suspend fun drain() = blockingIo(socket) {
-        val scratch = ByteArray(4096)
-        while (input.read(scratch) >= 0) Unit
+    suspend fun drain() = blockingIo(link) {
+        while (link.read() != null) Unit
     }
 
     /** Safe to call from any thread, any number of times. */
     override fun close() {
         // The decoder is left to its cleaner: a reader may still be using it.
-        socket.close()
+        link.close()
     }
 
     companion object {
@@ -87,7 +79,7 @@ class FramedConnection(private val socket: Socket) : Closeable {
                     socket.tcpNoDelay = true
                     socket.connect(InetSocketAddress(endpoint.host, endpoint.port), timeoutMs)
                 }
-                return FramedConnection(socket)
+                return FramedConnection(TcpLink(socket))
             } catch (e: IOException) {
                 socket.close()
                 throw e

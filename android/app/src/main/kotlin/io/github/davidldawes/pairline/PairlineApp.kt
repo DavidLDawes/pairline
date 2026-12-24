@@ -97,7 +97,7 @@ fun PairlineApp(
                     },
                 )
             }
-            entry<ThisPhoneKey> { ThisPhoneScreen(state, back) }
+            entry<ThisPhoneKey> { ThisPhoneScreen(state, back, model::useInternet) }
             entry<AboutKey> { AboutScreen(back, licences = { backStack.add(LicencesKey) }) }
             entry<LicencesKey> { LicencesScreen(back) }
         },

@@ -43,7 +43,7 @@ docs/             Design and protocol documents
 
 ## Building
 
-**Rust core** (needs Rust 1.89+):
+**Rust core** (needs Rust 1.91+):
 
 ```sh
 cd core

@@ -42,6 +42,10 @@ import org.junit.Test
  * - `-PhostPeerMode=connect`: the same without discovery. `-PhostPeerAddress`
  *   is the phone's `address:port`; it reconnects when the connection ends.
  *
+ * - `-PhostPeerMode=internet`: the same over the internet (prototype).
+ *   `-PhostPeerAddress` is the phone's internet address, from This phone;
+ *   without it, this waits for the phone to connect to the address it logs.
+ *
  * Once connected it takes every file offered, into `<dir>/files`, and logs how
  * fast each went. To make it send something, write lines to `<dir>/send.txt`,
  * which it reads and deletes: `text <words>` or `file <path>`. A file is offered
@@ -62,7 +66,20 @@ class HostPeer {
         note("device ID ${deviceId(identity.publicKey).toHex()}")
         when (System.getProperty("pairline.hostPeerMode", "discover")) {
             "pair" -> pair(device)
-            "connect" -> connect(device)
+            "connect" -> {
+                val (host, port) = address.split(":")
+                connect { key, secret -> PeerConnection.open(Endpoint(host, port.toInt()), device, key, secret, ::nextSession) }
+            }
+            "internet" -> InternetHost.start(device, emptyList()).use { internet ->
+                note("this computer's internet address is ${internet.address}")
+                while (internet.relay() == null) delay(200)
+                note("relay ${internet.relay()}")
+                if (System.getProperty("pairline.hostPeerAddress") == null) {
+                    listen(device, internet)
+                } else {
+                    connect { key, secret -> PeerConnection.open(internet, address, device, key, secret, ::nextSession) }
+                }
+            }
             else -> discover(device, identity.publicKey)
         }
     }
@@ -90,6 +107,13 @@ class HostPeer {
         note("connected (${if (connection.outgoing) "this computer" else "the phone"} opened it)")
         val files = Files(connection, CoroutineScope(coroutineContext + Job()))
         val orders = launch { obey(connection, files) }
+        val routes = launch {
+            var last: String? = null
+            while (true) {
+                connection.route?.takeIf { it != last }?.let { note("route: $it").also { _ -> last = it } }
+                delay(200)
+            }
+        }
         try {
             val now = System.currentTimeMillis()
             connection.sendText(newMessageId(now), "hello from the test computer", now)
@@ -109,6 +133,7 @@ class HostPeer {
             note("connection ended: ${e.message}")
         } finally {
             orders.cancel()
+            routes.cancel()
             files.stop()
         }
     }
@@ -205,15 +230,15 @@ class HostPeer {
         }
     }
 
-    private suspend fun connect(device: LocalDevice) {
+    private val address get() = System.getProperty("pairline.hostPeerAddress")!!
+
+    private suspend fun connect(open: suspend (key: ByteArray, secret: ByteArray) -> PeerConnection) {
         val (keyHex, secretHex) = File(dir, "peer").readLines()
-        val (host, port) = System.getProperty("pairline.hostPeerAddress")!!.split(":")
         withTimeoutOrNull(seconds * 1000) {
             while (true) {
                 val started = System.nanoTime()
                 try {
-                    val connection =
-                        PeerConnection.open(listOf(Endpoint(host, port.toInt())), device, keyHex.hexToBytes(), secretHex.hexToBytes(), ::nextSession)
+                    val connection = open(keyHex.hexToBytes(), secretHex.hexToBytes())
                     note("handshake done after ${since(started)} ms")
                     talk(connection)
                 } catch (e: IOException) {
@@ -225,6 +250,27 @@ class HostPeer {
         note("stopped after $seconds s")
     }
 
+    /** Wait for the phone to connect over the internet, again and again. */
+    private suspend fun listen(device: LocalDevice, internet: InternetHost) {
+        val (keyHex, secretHex) = File(dir, "peer").readLines()
+        withTimeoutOrNull(seconds * 1000) {
+            coroutineScope {
+                SessionListener(device, OnePeer(keyHex.hexToBytes(), secretHex.hexToBytes())).run(internet) { launch { talk(it) } }
+            }
+        }
+        note("stopped after $seconds s")
+    }
+
+    private class OnePeer(private val key: ByteArray, private val secret: ByteArray) : PeerStore {
+        override fun pairSecret(peerStatic: ByteArray) = if (peerStatic.contentEquals(key)) secret.copyOf() else null
+
+        // Only for this run: the phone's numbers go on rising, so that is enough to talk to it.
+        private var last = 0L
+
+        @Synchronized
+        override fun isNewSession(peerStatic: ByteArray, number: Long) = (number > last).also { if (it) last = number }
+    }
+
     private val seconds get() = (System.getProperty("pairline.hostPeerSeconds") ?: "120").toLong()
 
     private fun since(nanos: Long) = (System.nanoTime() - nanos) / 1_000_000
@@ -233,18 +279,10 @@ class HostPeer {
         val (keyHex, secretHex, name) = File(dir, "peer").readLines()
         val peerKey = keyHex.hexToBytes()
         val secret = secretHex.hexToBytes()
-        val store = object : PeerStore {
-            override fun pairSecret(peerStatic: ByteArray) = if (peerStatic.contentEquals(peerKey)) secret.copyOf() else null
-
-            // Only for this run: the phone's numbers go on rising, so that is enough to talk to it.
-            private var last = 0L
-
-            @Synchronized
-            override fun isNewSession(peerStatic: ByteArray, number: Long) = (number > last).also { if (it) last = number }
-        }
+        val store = OnePeer(peerKey, secret)
         val goFirst = lower(deviceId(own), deviceId(peerKey))
         note("peer $name; ${if (goFirst) "this computer" else "the phone"} has the lower ID and connects first")
-        val address = InetAddress.getByName(System.getProperty("pairline.hostPeerAddress")!!)
+        val local = InetAddress.getByName(address)
         withTimeoutOrNull(seconds * 1000) {
             withServer(47470) { server ->
                 coroutineScope {
@@ -260,12 +298,12 @@ class HostPeer {
                     launch { SessionListener(device, store).run(server) { talk(it) } }
 
                     val tags = DiscoveryTags.build(own, listOf(PeerSecret(peerKey, secret.copyOf())), DiscoveryTags.window(System.currentTimeMillis()))
-                    val jmdns = JmDNS.create(address, "pairline-test")
+                    val jmdns = JmDNS.create(local, "pairline-test")
                     val resolved = Channel<ServiceInfo>(Channel.UNLIMITED)
                     try {
                         val serviceName = "pairline-" + ByteArray(4).also(SecureRandom()::nextBytes).toHex()
                         jmdns.registerService(ServiceInfo.create(TYPE, serviceName, server.localPort, 0, 0, tags.attributes()))
-                        note("advertising $serviceName on $address:${server.localPort}")
+                        note("advertising $serviceName on $local:${server.localPort}")
                         jmdns.addServiceListener(TYPE, object : ServiceListener {
                             override fun serviceAdded(event: ServiceEvent) = jmdns.requestServiceInfo(event.type, event.name)
                             override fun serviceRemoved(event: ServiceEvent) = note("advert gone: ${event.name}")

@@ -24,14 +24,21 @@ class SessionListener(
      * [onConnected] takes ownership of each connection and must not block.
      * Strangers and failed handshakes are dropped without a reply.
      */
-    suspend fun run(server: ServerSocket, onConnected: (PeerConnection) -> Unit): Nothing = server.use {
+    suspend fun run(server: ServerSocket, onConnected: (PeerConnection) -> Unit): Nothing =
+        server.use { serve({ server.acceptFramed(filter) }, onConnected) }
+
+    /** The same for connections over the internet. */
+    suspend fun run(internet: InternetHost, onConnected: (PeerConnection) -> Unit): Nothing =
+        internet.use { serve(internet::accept, onConnected) }
+
+    private suspend fun serve(accept: suspend () -> FramedConnection, onConnected: (PeerConnection) -> Unit): Nothing =
         coroutineScope {
             // Handshakes run side by side so a silent stranger can't hold up a
             // paired phone; the cap bounds what strangers can tie up.
             val slots = Semaphore(MAX_HANDSHAKES)
             while (true) {
                 slots.acquire()
-                val connection = server.acceptFramed(filter)
+                val connection = accept()
                 launch {
                     try {
                         onConnected(PeerConnection.accept(connection, device, peers))
@@ -50,7 +57,6 @@ class SessionListener(
             @Suppress("UNREACHABLE_CODE")
             error("unreachable")
         }
-    }
 
     private companion object {
         const val MAX_HANDSHAKES = 8
@@ -72,7 +78,7 @@ internal suspend fun ServerSocket.acceptFramed(filter: SocketFilter = SocketFilt
         next
     }
     socket.tcpNoDelay = true
-    return FramedConnection(socket)
+    return FramedConnection(TcpLink(socket))
 }
 
 /**

@@ -18,6 +18,7 @@ import io.github.davidldawes.pairline.core.WifiHotspot
 import io.github.davidldawes.pairline.core.deviceId
 import io.github.davidldawes.pairline.core.isInviteAddress
 import io.github.davidldawes.pairline.core.parseInvite
+import io.github.davidldawes.pairline.core.isInternetAddress
 import io.github.davidldawes.pairline.data.FileState
 import io.github.davidldawes.pairline.data.IdentityStore
 import io.github.davidldawes.pairline.data.PairlineStore
@@ -44,10 +45,12 @@ import io.github.davidldawes.pairline.net.SessionListener
 import io.github.davidldawes.pairline.net.discoveryWindows
 import io.github.davidldawes.pairline.net.hostPairing
 import io.github.davidldawes.pairline.net.ClosedByPeer
+import io.github.davidldawes.pairline.net.InternetHost
 import io.github.davidldawes.pairline.net.LocalNetworks
 import io.github.davidldawes.pairline.net.Allowance
 import io.github.davidldawes.pairline.net.joinPairing
 import io.github.davidldawes.pairline.net.lanAddresses
+import io.github.davidldawes.pairline.net.nameServers
 import io.github.davidldawes.pairline.net.newMessageId
 import io.github.davidldawes.pairline.net.safeFileName
 import io.github.davidldawes.pairline.net.withServer
@@ -65,6 +68,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -174,6 +178,18 @@ sealed interface HotspotState {
     data class Joined(val host: String) : HotspotState
 }
 
+/**
+ * PROTOTYPE: connections over the internet are on. [address] is this phone's,
+ * null while starting; [relay] is the server it can be reached through, null
+ * until there is one. [routes] tells how each connection over the internet
+ * travels, by the peer's name.
+ */
+data class InternetState(
+    val address: String? = null,
+    val relay: String? = null,
+    val routes: Map<String, String> = emptyMap(),
+)
+
 data class UiState(
     val deviceId: String? = null,
     val lanAddresses: List<String> = emptyList(),
@@ -185,6 +201,8 @@ data class UiState(
     val peersLoaded: Boolean = false,
     val pairing: PairingState = PairingState.Idle,
     val hotspot: HotspotState? = null,
+    /** Null while off. */
+    val internet: InternetState? = null,
     val connecting: Set<String> = emptySet(),
     val connected: Set<String> = emptySet(),
     /** Paired phones seen on this network. */
@@ -268,6 +286,8 @@ class Messenger private constructor(private val application: Application) {
     /** Peers the user disconnected; not reconnected until they are seen again or the user connects. */
     private val held = mutableSetOf<String>()
     private var listening: Job? = null
+    private var internet: InternetHost? = null
+    private var internetJob: Job? = null
     private var pairing: Job? = null
     private var decision: CompletableDeferred<Boolean>? = null
 
@@ -463,7 +483,14 @@ class Messenger private constructor(private val application: Application) {
         false
     }
 
-    private suspend fun open(key: String, endpoints: List<Endpoint>) {
+    private suspend fun open(key: String, endpoints: List<Endpoint>) = opening(key) { publicKey, secret, nextNumber ->
+        PeerConnection.open(endpoints, device, publicKey, secret, nextNumber, networks)
+    }
+
+    private suspend fun opening(
+        key: String,
+        connect: suspend (publicKey: ByteArray, secret: ByteArray, nextNumber: suspend () -> Long) -> PeerConnection,
+    ) {
         _state.update { it.copy(connecting = it.connecting + key) }
         try {
             val publicKey = key.hexToBytes()
@@ -472,13 +499,69 @@ class Messenger private constructor(private val application: Application) {
                 val nextNumber = suspend {
                     store.nextSession(publicKey) ?: throw IOException("this phone is no longer paired")
                 }
-                attach(PeerConnection.open(endpoints, device, publicKey, secret, nextNumber, networks))
+                attach(connect(publicKey, secret, nextNumber))
             } finally {
                 secret.fill(0)
             }
         } finally {
             _state.update { it.copy(connecting = it.connecting - key) }
         }
+    }
+
+    // ---------- internet (prototype) ----------
+
+    /**
+     * Go on the internet, or leave it and end the connections over it. Off
+     * until the user asks, every time the app starts: the relay servers are
+     * someone else's and see this phone's IP address.
+     */
+    fun useInternet(on: Boolean) {
+        val before = internetJob
+        before?.cancel()
+        internetJob = null
+        if (!on) {
+            _state.update { it.copy(internet = null) }
+            return
+        }
+        _state.update { it.copy(internet = InternetState()) }
+        internetJob = attempt("Internet connections stopped") {
+            before?.join()
+            try {
+                coroutineScope {
+                    nameServers(application).collect { servers ->
+                        internet?.let {
+                            it.networkChanged(servers)
+                            return@collect
+                        }
+                        val host = InternetHost.start(device, servers)
+                        internet = host
+                        launch { SessionListener(device, store).run(host, ::attach) }
+                        launch { watchInternet(host) }
+                    }
+                }
+            } finally {
+                internet?.close()
+                internet = null
+                // Unless the user has turned it off and on again.
+                if (internetJob === currentCoroutineContext()[Job]) _state.update { it.copy(internet = null) }
+            }
+        }
+    }
+
+    private suspend fun watchInternet(host: InternetHost) {
+        while (true) {
+            val routes = connections.mapNotNull { (key, connection) ->
+                val route = connection.route ?: return@mapNotNull null
+                (state.value.peers.find { it.key == key }?.name ?: key.take(8)) to route
+            }.toMap()
+            _state.update { it.copy(internet = InternetState(host.address, host.relay(), routes)) }
+            delay(1_000)
+        }
+    }
+
+    private suspend fun openInternet(key: String, address: String) = opening(key) { publicKey, secret, nextNumber ->
+        val host = internet ?: throw IOException("turn on internet connections under This phone first")
+        PeerConnection.open(host, address, device, publicKey, secret, nextNumber)
     }
 
     fun stopListening() {
@@ -1010,6 +1093,10 @@ class Messenger private constructor(private val application: Application) {
         askedAt[peer.key] = SystemClock.elapsedRealtime()
         _state.update { it.copy(refusedBy = it.refusedBy - peer.key) }
         attempt("Could not connect") {
+            if (isInternetAddress(address.trim())) {
+                openInternet(peer.key, address.trim())
+                return@attempt
+            }
             val endpoints = if (address.isBlank()) {
                 nearby[peer.key] ?: throw IOException(
                     "${peer.name} isn't showing up on this network. Check that both phones are on the same Wi-Fi.",

@@ -18,6 +18,8 @@ use p2p_core::proto::{self, Envelope, envelope::Body};
 use p2p_core::session::{self, Session};
 use zeroize::{Zeroize, Zeroizing};
 
+mod internet;
+
 uniffi::setup_scaffolding!();
 
 /// Errors surfaced to Kotlin.

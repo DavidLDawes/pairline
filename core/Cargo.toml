@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/p2p-core", "crates/p2p-ffi", "crates/p2p-testkit"]
+members = ["crates/p2p-core", "crates/p2p-ffi", "crates/p2p-net", "crates/p2p-testkit"]
 
 [workspace.package]
 edition = "2024"
 license = "MPL-2.0"
 repository = "https://github.com/DavidLDawes/pairline"
-rust-version = "1.89"
+rust-version = "1.91"
 
 # Debug builds, the Android debug APKs included, run optimised: fully for
 # dependencies (ChaCha20-Poly1305, BLAKE3), lightly for our own crates, where

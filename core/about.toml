@@ -20,3 +20,7 @@ accepted = [
 targets = ["aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+
+# Mozilla's list of certificate authorities, as in deny.toml.
+[webpki-roots]
+accepted = ["CDLA-Permissive-2.0"]

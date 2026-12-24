@@ -24,7 +24,7 @@ android {
             // :core-bindings makes for UniFFI.
             it.systemProperty("jna.library.path", rootDir.resolve("../core/target/debug").canonicalPath)
             // HostPeer, a manual test against a real phone, runs only when given a directory.
-            for (name in listOf("hostPeer", "hostPeerMode", "hostPeerSeconds", "hostPeerAddress")) {
+            for (name in listOf("hostPeer", "hostPeerMode", "hostPeerSeconds", "hostPeerAddress", "internetTest")) {
                 providers.gradleProperty(name).orNull?.let { value -> it.systemProperty("pairline.$name", value) }
             }
         }

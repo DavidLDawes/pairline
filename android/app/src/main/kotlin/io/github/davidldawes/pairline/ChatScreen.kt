@@ -490,7 +490,7 @@ private fun AddressDialog(onDismiss: () -> Unit, onConnect: (String) -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Only needed if the phones don't find each other. The other phone shows its address under This phone.")
-                OutlinedTextField(address, { address = it }, label = { Text("Address (ip:port)") }, singleLine = true)
+                OutlinedTextField(address, { address = it }, label = { Text("Address (ip:port, or internet)") }, singleLine = true)
             }
         },
         confirmButton = { TextButton(onClick = { onConnect(address) }, enabled = address.isNotBlank()) { Text("Connect") } },

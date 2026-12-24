@@ -27,6 +27,16 @@ allow = [
     "Unlicense",
 ]
 
+# Mozilla's list of certificate authorities, which iroh uses to check relay
+# servers. The licence covers data, and only asks for its text to be passed on.
+[[licenses.exceptions]]
+allow = ["CDLA-Permissive-2.0"]
+crate = "webpki-roots"
+
+[[licenses.exceptions]]
+allow = ["CDLA-Permissive-2.0"]
+crate = "webpki-root-certs"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

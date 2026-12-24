@@ -77,6 +77,9 @@ class PeerConnection private constructor(
     val localAddress: String? get() = connection.localAddress
     val remoteAddress: String? get() = connection.remoteAddress
 
+    /** How packets travel now, if this goes over the internet; null on the local network. */
+    val route: String? get() = connection.route
+
     // Noise numbers its messages, so sealing and writing must happen together.
     private val sending = Mutex()
 
@@ -283,18 +286,34 @@ class PeerConnection private constructor(
             pairSecret: ByteArray,
             nextNumber: suspend () -> Long,
             binder: SocketBinder = SocketBinder.ANY,
-        ): PeerConnection {
-            val connection = FramedConnection.connect(endpoint, binder = binder)
-            return handshake(connection) {
-                val number = nextNumber()
-                device.withIdentity { SessionInitiator(it, peerStatic, pairSecret, number, device.hello) }.use { initiator ->
-                    connection.send(initiator.firstMessage())
-                    val session = initiator.readReply(connection.receive())
-                    // The responder treats us as connected only once a
-                    // transport message arrives, so send one straight away.
-                    connection.send(session.sealPing(0u))
-                    PeerConnection(connection, session, first = null, outgoing = true)
-                }
+        ): PeerConnection =
+            open(FramedConnection.connect(endpoint, binder = binder), device, peerStatic, pairSecret, nextNumber)
+
+        /** Connect over the internet to the paired peer whose [InternetHost.address] is [address]. */
+        suspend fun open(
+            internet: InternetHost,
+            address: String,
+            device: LocalDevice,
+            peerStatic: ByteArray,
+            pairSecret: ByteArray,
+            nextNumber: suspend () -> Long,
+        ): PeerConnection = open(internet.connect(address), device, peerStatic, pairSecret, nextNumber)
+
+        private suspend fun open(
+            connection: FramedConnection,
+            device: LocalDevice,
+            peerStatic: ByteArray,
+            pairSecret: ByteArray,
+            nextNumber: suspend () -> Long,
+        ): PeerConnection = handshake(connection) {
+            val number = nextNumber()
+            device.withIdentity { SessionInitiator(it, peerStatic, pairSecret, number, device.hello) }.use { initiator ->
+                connection.send(initiator.firstMessage())
+                val session = initiator.readReply(connection.receive())
+                // The responder treats us as connected only once a
+                // transport message arrives, so send one straight away.
+                connection.send(session.sealPing(0u))
+                PeerConnection(connection, session, first = null, outgoing = true)
             }
         }
 
