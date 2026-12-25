@@ -9,6 +9,7 @@ import android.security.keystore.KeyProperties
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -23,21 +24,27 @@ import javax.crypto.spec.GCMParameterSpec
  * store in app-private files; they are useless on any other device. Every
  * Keystore failure is a [GeneralSecurityException]; Android also throws some
  * as [ProviderException], which nothing would expect.
+ *
+ * All blobs depend on the one key, and generating it again would replace it.
+ * So only [wrap] generates it, and only while not [inUse]: Android can answer
+ * that there is no key when the Keystore merely failed.
  */
 class KeyWrapper(
     private val context: Context,
     private val alias: String = DEFAULT_ALIAS,
+    /** Whether anything wrapped with the key is stored. */
+    private val inUse: () -> Boolean = { hasWrappedFiles(context) },
 ) {
     fun wrap(plaintext: ByteArray): ByteArray = guarded {
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
+        cipher.init(Cipher.ENCRYPT_MODE, key(mayGenerate = true))
         cipher.iv + cipher.doFinal(plaintext)
     }
 
     fun unwrap(blob: ByteArray): ByteArray = guarded {
         if (blob.size <= IV_LEN) throw GeneralSecurityException("wrapped blob too short")
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, blob, 0, IV_LEN))
+        cipher.init(Cipher.DECRYPT_MODE, key(mayGenerate = false), GCMParameterSpec(TAG_BITS, blob, 0, IV_LEN))
         cipher.doFinal(blob, IV_LEN, blob.size - IV_LEN)
     }
 
@@ -51,9 +58,12 @@ class KeyWrapper(
      * One at a time across all instances: two first uses at once would each
      * generate a key, and the second would replace the one the first used.
      */
-    private fun key(): SecretKey = synchronized(KeyWrapper::class.java) {
+    private fun key(mayGenerate: Boolean): SecretKey = synchronized(KeyWrapper::class.java) {
         val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        // Not getEntry, which returns null for any failure. Since Android 12
+        // getKey does so only if there is no key.
+        ks.getKey(alias, null)?.let { return it as SecretKey }
+        if (!mayGenerate || inUse()) throw UnrecoverableKeyException("the Keystore has no key for what is stored")
         if (hasStrongBox()) {
             try {
                 return generate(strongBox = true)
@@ -86,6 +96,13 @@ class KeyWrapper(
 
     companion object {
         const val DEFAULT_ALIAS = "pairline-wrap-v1"
+
+        /** How the name of every file holding a wrapped blob must end, under `noBackupFilesDir`. */
+        const val FILE_SUFFIX = ".wrapped"
+
+        private fun hasWrappedFiles(context: Context): Boolean =
+            context.noBackupFilesDir.walk().any { it.name.endsWith(FILE_SUFFIX) }
+
         private const val KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val IV_LEN = 12

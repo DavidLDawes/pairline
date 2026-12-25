@@ -423,7 +423,7 @@ class PairlineStoreTest {
     fun firstUseFromManyThreadsMakesOneKey() {
         val alias = "pairline-test-${System.nanoTime()}"
         val blobs = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
-        List(8) { thread { blobs += KeyWrapper(context, alias).wrap(id(4)) } }.forEach { it.join() }
+        List(8) { thread { blobs += KeyWrapper(context, alias) { false }.wrap(id(4)) } }.forEach { it.join() }
         assertEquals(8, blobs.size)
         for (blob in blobs) assertArrayEquals(id(4), KeyWrapper(context, alias).unwrap(blob))
         java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
