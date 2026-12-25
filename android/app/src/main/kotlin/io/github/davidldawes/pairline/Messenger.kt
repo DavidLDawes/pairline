@@ -79,8 +79,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -242,9 +240,6 @@ class Messenger private constructor(private val application: Application) {
 
     /** When the user was last told that this phone is too full for messages. */
     @Volatile private var spaceWarnedAt: Long? = null
-
-    /** So that the preferences sent last are always the latest. */
-    private val preferences = Mutex()
 
     /** The file exchange on each live connection, by peer. */
     private val exchanges = mutableMapOf<String, FileExchange>()
@@ -488,7 +483,7 @@ class Messenger private constructor(private val application: Application) {
 
     // ---------- pairing ----------
 
-    fun host() = pair("hosting") { step ->
+    fun host() = pair("hosting", HOST_DECLINED) { step ->
         val addresses = state.value.lanAddresses
         if (addresses.isEmpty()) throw IOException("connect to Wi-Fi first, or use this phone's hotspot")
         if (addresses.none(::isInviteAddress)) {
@@ -502,7 +497,7 @@ class Messenger private constructor(private val application: Application) {
      * It stays on afterwards, so the phones can talk, until [endHotspot].
      * Call once the permission for it is granted.
      */
-    fun hostOnHotspot() = pair("hosting on a hotspot") { step ->
+    fun hostOnHotspot() = pair("hosting on a hotspot", HOST_DECLINED) { step ->
         step(PairingStep.HOTSPOT)
         setPairing(PairingState.Busy("Starting the hotspot…"))
         val hotspot = hosted ?: startHotspot()
@@ -617,7 +612,7 @@ class Messenger private constructor(private val application: Application) {
         notify("Could not start the camera")
     }
 
-    private fun join(invite: String) = pair("joining") { step ->
+    private fun join(invite: String) = pair("joining", "Pairing declined") { step ->
         val info = parseInvite(invite)
         val binder = info.hotspot?.let {
             step(PairingStep.JOINING)
@@ -694,12 +689,13 @@ class Messenger private constructor(private val application: Application) {
     }
 
     /**
-     * Run one pairing as [role] ("hosting" or "joining"). The log says how it
+     * Run one pairing as [role] ("hosting" or "joining"); [declined] tells the
+     * user that one of them said no. The log says how it
      * ended and how far it got, so a failure can be read after its notice has
      * gone. It holds exception types and messages only, which never carry
      * keys, secrets or the invite.
      */
-    private fun pair(role: String, block: suspend (step: (PairingStep) -> Unit) -> Boolean) {
+    private fun pair(role: String, declined: String, block: suspend (step: (PairingStep) -> Unit) -> Boolean) {
         if (pairing?.isActive == true) return
         dismissNotice()
         pairing = attempt("Pairing failed") {
@@ -712,7 +708,7 @@ class Messenger private constructor(private val application: Application) {
                 Log.i(TAG, "$role: ${if (accepted) "paired" else "declined"}")
                 if (accepted) saved?.let { done -> _state.update { it.copy(justPaired = done.key.toHex()) } }
                 if (!accepted) stopIdleHotspot()
-                notify(if (accepted) "Paired" else "Pairing declined")
+                notify(if (accepted) "Paired" else declined)
             } catch (e: CancellationException) {
                 Log.i(TAG, "$role: cancelled while ${at()}")
                 stopIdleHotspot()
@@ -877,9 +873,8 @@ class Messenger private constructor(private val application: Application) {
         connections[peer.key]?.let { tellPreferences(it) }
     }
 
-    private suspend fun tellPreferences(connection: PeerConnection) = preferences.withLock {
-        connection.sendPreferences(refusesFiles = !store.allowsFilesIn(connection.peerStatic))
-    }
+    private suspend fun tellPreferences(connection: PeerConnection) =
+        connection.sendPreferences { !store.allowsFilesIn(connection.peerStatic) }
 
     fun setStayConnected(peer: PeerRow, on: Boolean) = attempt("Could not change the setting") {
         store.setStayConnected(peer.key.hexToBytes(), on)
@@ -922,18 +917,15 @@ class Messenger private constructor(private val application: Application) {
     private inner class Ledger : FileLedger {
         override suspend fun offered(peer: ByteArray, offer: FileOffer): StoredIncoming {
             val mimeType = offer.mimeType.takeIf { MIME_TYPE.matches(it) } ?: GENERIC_TYPE
-            val known = store.incoming(peer, offer.id)
-            // One with a final answer already gets the same one again.
-            val settled = known?.file?.state in SETTLED
-            if (!settled && !store.allowsFilesIn(peer)) return StoredIncoming.refused(OfferStatus.FILES_OFF)
-            val isNew = known == null
+            val isNew = store.incoming(peer, offer.id) == null
             if (isNew) {
                 if (isFull()) return StoredIncoming.refused(OfferStatus.NO_SPACE)
                 if (store.awaitingFiles(peer) >= MAX_AWAITING) return StoredIncoming.refused(OfferStatus.TOO_MANY)
             }
             val stored = store.offeredFile(peer, offer.id, offer.name, offer.size, mimeType, offer.hash, offer.sentAtMs)
+                ?: return StoredIncoming.refused(OfferStatus.FILES_OFF)
             if (isNew && stored.file?.state == FileState.AWAITING) announce(peer, "Wants to send you ${stored.body}")
-            if (isNew) pace(peer, 0)
+            val pauseMs = if (isNew) pauseAfter(peer, 0) else 0
             // A text with this ID: nothing matches, so the offer is refused.
             val file = stored.file ?: return StoredIncoming("", -1, ByteArray(0), OfferStatus.DECLINED)
             val status = when (file.state) {
@@ -943,7 +935,7 @@ class Messenger private constructor(private val application: Application) {
                 FileState.DELETED -> OfferStatus.DELETED
                 else -> OfferStatus.ACCEPTED
             }
-            return StoredIncoming(stored.body, file.size, file.hash, status)
+            return StoredIncoming(stored.body, file.size, file.hash, status, pauseMs)
         }
 
         override suspend fun arrived(peer: ByteArray, id: ByteArray) {
@@ -980,7 +972,8 @@ class Messenger private constructor(private val application: Application) {
         }
         if (store.addReceived(peer, text.messageId, text.body, text.sentAtMs)) {
             announce(peer, text.body)
-            pace(peer, text.body.encodeToByteArray().size)
+            // Nothing more is read from this peer meanwhile.
+            delay(pauseAfter(peer, text.body.encodeToByteArray().size))
         }
         return true
     }
@@ -996,9 +989,9 @@ class Messenger private constructor(private val application: Application) {
         announce(peer, "Sent you a message, but this phone is almost full. Free some space, then reconnect.")
     }
 
-    /** Wait if [peer] has stored more than its [Allowance] with this. Nothing more is read from it meanwhile. */
-    private suspend fun pace(peer: ByteArray, bytes: Int) =
-        delay(allowances.computeIfAbsent(peer.toHex()) { Allowance(nowMs = SystemClock::elapsedRealtime) }.use(bytes))
+    /** How long to wait before reading on, in ms, if [peer] has stored more than its [Allowance] with this. */
+    private fun pauseAfter(peer: ByteArray, bytes: Int): Long =
+        allowances.computeIfAbsent(peer.toHex()) { Allowance(nowMs = SystemClock::elapsedRealtime) }.use(bytes)
 
     // ---------- sessions ----------
 
@@ -1254,6 +1247,9 @@ class Messenger private constructor(private val application: Application) {
         /** A refusal this soon after the user tapped Connect is reported to them. */
         private const val ASKED_RECENTLY_MS = 15_000L
 
+        /** Someone in the middle could tell the other phone that this one accepted. */
+        private const val HOST_DECLINED = "Not paired. If the other phone says Paired, unpair it there."
+
         /** Preferred session port, so a typed address keeps working. */
         const val DEFAULT_PORT = 47470
 
@@ -1289,9 +1285,6 @@ class Messenger private constructor(private val application: Application) {
         private val MIME_TYPE = Regex("[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}", RegexOption.IGNORE_CASE)
 
         private const val PROGRESS_MS = 250L
-
-        /** Incoming files whose state no new offer of them changes. */
-        private val SETTLED = setOf(FileState.DONE, FileState.DECLINED, FileState.DELETED)
 
         /** Most files from one peer that may await the user's answer at once. */
         private const val MAX_AWAITING = 50
