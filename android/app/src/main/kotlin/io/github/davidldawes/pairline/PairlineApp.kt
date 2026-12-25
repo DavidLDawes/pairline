@@ -9,6 +9,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -49,6 +50,8 @@ fun PairlineApp(
     onAllowLan: () -> Unit,
     onScan: () -> Unit,
     onHotspot: () -> Unit,
+    /** Whether the pairing screen is showing. */
+    onPairing: (Boolean) -> Unit,
     /** A chat to open now, from a notification; [onOpened] once it is. */
     openPeer: String? = null,
     onOpened: () -> Unit = {},
@@ -68,6 +71,7 @@ fun PairlineApp(
     // However the user left it, a notification included: the code must not go on working unseen.
     val pairing = PairKey in backStack
     LaunchedEffect(pairing) { if (!pairing) model.cancelPairing() }
+    SideEffect { onPairing(pairing) }
 
     openPeer?.let { peer ->
         LaunchedEffect(peer) {

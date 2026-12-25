@@ -3,11 +3,14 @@ package io.github.davidldawes.pairline
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.MotionEvent
+import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -29,6 +32,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val model by lazy { Messenger.get(this) }
     private var lanAllowed by mutableStateOf(false)
+    private var pairing = false
 
     /** A chat to open, from a notification. */
     private var openPeer by mutableStateOf<String?>(null)
@@ -58,14 +62,17 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    PairlineApp(
-                        model, lanAllowed,
-                        onAllowLan = { askForLan.launch(LAN_PERMISSION) },
-                        onScan = ::startScan,
-                        onHotspot = ::startHotspot,
-                        openPeer = openPeer,
-                        onOpened = { openPeer = null },
-                    )
+                    PrivateKeyboard {
+                        PairlineApp(
+                            model, lanAllowed,
+                            onAllowLan = { askForLan.launch(LAN_PERMISSION) },
+                            onScan = ::startScan,
+                            onHotspot = ::startHotspot,
+                            onPairing = ::onPairing,
+                            openPeer = openPeer,
+                            onOpened = { openPeer = null },
+                        )
+                    }
                 }
             }
         }
@@ -93,6 +100,30 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) model.onScreen(false)
         // Listen only in the foreground. Rotation restarts it straight away.
         model.stopListening()
+    }
+
+    /**
+     * The pairing screen shows secrets: the code, and a hotspot's password. So
+     * keep it out of screenshots, recordings and casts. Debug builds don't, as
+     * testing between emulators copies the code from a screenshot.
+     */
+    private fun onPairing(showing: Boolean) {
+        pairing = showing
+        val debuggable = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+        window.setFlags(if (showing && !debuggable) FLAG_SECURE else 0, FLAG_SECURE)
+    }
+
+    /**
+     * Another app's window over the pairing screen could show one thing while
+     * the user's tap says yes to another, so ignore such taps. Android 12 and
+     * later block some of them, but not through a window that is partly
+     * see-through.
+     */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val covered = event.flags and MotionEvent.FLAG_WINDOW_IS_OBSCURED != 0
+        if (!pairing || !covered) return super.dispatchTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) model.onCovered()
+        return true
     }
 
     /** Android 13 (API 33) added a runtime permission for notifications. Asked once; Settings after that. */

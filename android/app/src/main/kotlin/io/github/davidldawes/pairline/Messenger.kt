@@ -673,6 +673,10 @@ class Messenger private constructor(private val application: Application) {
         return hotspot
     }
 
+    /** A tap on the pairing screen was ignored, because another app's window was over it. */
+    fun onCovered() =
+        notify("Another app is showing something over Pairline, so taps don't work here. Turn it off, then try again.")
+
     /** The user has joined the hotspot in Settings; see [PairingState.JoinWifi]. */
     fun joinedByHand() {
         joinedByHand?.complete(Unit)
