@@ -13,6 +13,7 @@ import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -79,6 +80,9 @@ class PeerConnection private constructor(
 
     // Noise numbers its messages, so sealing and writing must happen together.
     private val sending = Mutex()
+
+    // Held while the preferences are looked up and sent.
+    private val preferences = Mutex()
 
     // Keep-alive intervals since the peer was last heard from, and messages written.
     private val quiet = AtomicInteger()
@@ -151,8 +155,15 @@ class PeerConnection private constructor(
     suspend fun sendText(messageId: ByteArray, body: String, sentAtMs: Long) =
         send { it.sealText(messageId, body, sentAtMs) }
 
-    /** Tell the peer what this phone's user has chosen for it: at the start, and on every change. */
-    suspend fun sendPreferences(refusesFiles: Boolean) = send { it.sealPreferences(refusesFiles) }
+    /**
+     * Tell the peer what this phone's user has chosen for it: at the start, and
+     * on every change. [refusesFiles] looks it up, one call at a time, so that
+     * what is sent last is always the latest.
+     */
+    suspend fun sendPreferences(refusesFiles: suspend () -> Boolean) = preferences.withLock {
+        val refuses = refusesFiles()
+        send { it.sealPreferences(refuses) }
+    }
 
     private suspend fun handle(message: Incoming, onEvent: suspend (PeerEvent) -> Unit) {
         when (message) {
@@ -241,6 +252,9 @@ class PeerConnection private constructor(
         /** Message 1 without its Hello: Noise's 96 bytes, an ML-KEM-1024 public key, the session number and its proof. */
         private const val MIN_FIRST_MESSAGE = 96 + 1568 + 8 + 32
 
+        /** A refused session closes at a multiple of this after its first message. */
+        internal const val REFUSAL_MS = 500L
+
         /** Longest text in UTF-8, leaving room for the envelope in one Noise message. */
         const val MAX_TEXT_BYTES = 60 * 1024
 
@@ -302,6 +316,9 @@ class PeerConnection private constructor(
          * Answer an incoming connection. A repeated message 1 gets no answer,
          * but one that was held back could still come from anyone, so this
          * waits for the first valid transport message before returning.
+         *
+         * How far a refused message 1 got depends on whether it was meant for
+         * this phone, so refusals wait until the time no longer shows it.
          */
         internal suspend fun accept(
             connection: FramedConnection,
@@ -311,10 +328,30 @@ class PeerConnection private constructor(
             val hello = connection.receive()
             // Decided before the Keystore is asked for the identity.
             if (hello.size < MIN_FIRST_MESSAGE) throw IOException("not a session")
-            val accepted = device.withIdentity { acceptSession(it, hello, device.hello, peers) }
+            val start = System.nanoTime()
+            val accepted = try {
+                device.withIdentity { acceptSession(it, hello, device.hello, peers) }
+            } catch (e: Exception) {
+                waitToRefuse(start)
+                throw e
+            }
             connection.send(accepted.reply)
             val first = openMessage(accepted.session, connection.receive())
             PeerConnection(connection, accepted.session, first, outgoing = false)
+        }
+
+        /** Wait for the next multiple of [REFUSAL_MS] after [start], a [System.nanoTime]. */
+        private suspend fun waitToRefuse(start: Long) = withContext(Dispatchers.Default) {
+            val step = REFUSAL_MS * 1_000_000
+            val due = start + ((System.nanoTime() - start) / step + 1) * step
+            // This counts whole milliseconds from now, and so would still show
+            // a smaller difference: wait for the last one exactly.
+            delay((due - System.nanoTime()) / 1_000_000 - 1)
+            while (true) {
+                val left = due - System.nanoTime()
+                if (left <= 0) break
+                LockSupport.parkNanos(left)
+            }
         }
 
         private suspend fun openMessage(session: SecureSession, ciphertext: ByteArray): Incoming =

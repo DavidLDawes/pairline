@@ -228,10 +228,10 @@ class PairlineStoreTest {
         // Incoming: stored once, and a failed one starts again when offered again.
         store.setAutoAcceptFiles(bob, true)
         assertTrue(store.conversations().first().single().autoAcceptFiles)
-        val first = store.offeredFile(bob, id(3), "song.mp3", 500, "audio/mpeg", hash, 3)
+        val first = store.offeredFile(bob, id(3), "song.mp3", 500, "audio/mpeg", hash, 3)!!
         assertEquals(FileState.PENDING, first.file!!.state)
         store.fileFailed(bob, id(3), outgoing = false, reason = "arrived damaged")
-        val again = store.offeredFile(bob, id(3), "other.mp3", 999, "audio/mpeg", hash, 3)
+        val again = store.offeredFile(bob, id(3), "other.mp3", 999, "audio/mpeg", hash, 3)!!
         assertEquals("song.mp3", again.body)
         assertEquals(500L, again.file!!.size)
         val retried = store.messagesWith(bob, 10).first().single { !it.outgoing }.file!!
@@ -242,14 +242,14 @@ class PairlineStoreTest {
 
         // Without auto-accept, a file awaits the user's answer, given once.
         store.setAutoAcceptFiles(bob, false)
-        assertEquals(FileState.AWAITING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5).file!!.state)
-        assertEquals(FileState.AWAITING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5).file!!.state)
+        assertEquals(FileState.AWAITING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5)!!.file!!.state)
+        assertEquals(FileState.AWAITING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5)!!.file!!.state)
         assertTrue(store.decideFile(bob, id(5), accept = true))
         assertFalse(store.decideFile(bob, id(5), accept = false))
-        assertEquals(FileState.PENDING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5).file!!.state)
+        assertEquals(FileState.PENDING, store.offeredFile(bob, id(5), "a.pdf", 9, "application/pdf", hash, 5)!!.file!!.state)
         store.offeredFile(bob, id(6), "b.pdf", 9, "application/pdf", hash, 6)
         assertTrue(store.decideFile(bob, id(6), accept = false))
-        val declined = store.offeredFile(bob, id(6), "b.pdf", 9, "application/pdf", hash, 6).file!!
+        val declined = store.offeredFile(bob, id(6), "b.pdf", 9, "application/pdf", hash, 6)!!.file!!
         assertEquals(FileState.DECLINED, declined.state)
         assertEquals("declined", declined.error)
         assertTrue(store.addReceived(bob, id(7), "after", 7))
@@ -313,7 +313,7 @@ class PairlineStoreTest {
         store.setAutoAcceptFiles(bob, true)
         store.offeredFile(bob, id(3), "c.bin", 10, "application/octet-stream", hash, 3)
         assertTrue(store.deleteFile(bob, id(3), outgoing = false))
-        assertEquals(FileState.DELETED, store.offeredFile(bob, id(3), "c.bin", 10, "application/octet-stream", hash, 3).file!!.state)
+        assertEquals(FileState.DELETED, store.offeredFile(bob, id(3), "c.bin", 10, "application/octet-stream", hash, 3)!!.file!!.state)
         store.fileArrived(bob, id(3))
         assertEquals(FileState.DELETED, state(false, 3).state)
 
@@ -338,7 +338,7 @@ class PairlineStoreTest {
         store.savePeer(ann, secret, "Ann")
         store.savePeer(bob, secret, "Bob")
         suspend fun offer(peer: ByteArray, n: Int) =
-            store.offeredFile(peer, id(n), "f$n", 10, "a/b", ByteArray(32), 1).file!!.state
+            store.offeredFile(peer, id(n), "f$n", 10, "a/b", ByteArray(32), 1)!!.file!!.state
         suspend fun state(peer: ByteArray, n: Int) = store.incoming(peer, id(n))!!.file!!.state
         assertTrue(store.allowsFilesIn(ann))
         assertFalse(store.allowsFilesIn(ByteArray(32)))
@@ -361,6 +361,13 @@ class PairlineStoreTest {
             (1..4).map { state(ann, it) },
         )
         assertEquals(0, store.awaitingFiles(ann))
+        // Nothing new is stored, and no answer changes, but a file that is whole still says so.
+        suspend fun offerNow(n: Int) = store.offeredFile(ann, id(n), "f$n", 10, "a/b", ByteArray(32), 1)?.file?.state
+        assertNull(offerNow(5))
+        assertNull(store.incoming(ann, id(5)))
+        assertNull(offerNow(1))
+        assertEquals(FileState.REFUSED, state(ann, 1))
+        assertEquals(FileState.DONE, offerNow(3))
         // Bob's are untouched.
         assertTrue(store.allowsFilesIn(bob))
         assertEquals(FileState.AWAITING, state(bob, 1))

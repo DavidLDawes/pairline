@@ -55,6 +55,22 @@ class IdentityStoreTest {
         assertFalse(first.publicKey.contentEquals(load().publicKey))
     }
 
+    /** As when the app is killed during its first start. */
+    @Test
+    fun aHalfWrittenKeyIsNotTakenForTheRealOne() {
+        val half = File(key.path + ".new").apply { parentFile!!.mkdirs() }
+        half.writeBytes(ByteArray(3))
+        val made = load()
+        assertArrayEquals(made.privateKey, load(paired = true).privateKey)
+        assertFalse(half.exists())
+        // A failed write leaves nothing: here, a folder is in the way.
+        val target = File(context.cacheDir, "taken").apply { mkdirs() }
+        File(target, "file").writeText("x")
+        assertThrows(IOException::class.java) { writeNew(target, ByteArray(3)) }
+        assertFalse(File(target.path + ".new").exists())
+        target.deleteRecursively()
+    }
+
     @Test
     fun aDamagedKeyIsAnErrorTheAppHandles() {
         load()

@@ -65,6 +65,10 @@ fun PairlineApp(
         }
     }
 
+    // However the user left it, a notification included: the code must not go on working unseen.
+    val pairing = PairKey in backStack
+    LaunchedEffect(pairing) { if (!pairing) model.cancelPairing() }
+
     openPeer?.let { peer ->
         LaunchedEffect(peer) {
             while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)

@@ -426,6 +426,30 @@ class LoopbackTest {
         listening.cancelAndJoin()
     }
 
+    @Test
+    fun refusalsTakeTheSameTimeWhateverTheReason() = test {
+        pair(accept = true)
+        val recorded = bob.device.withIdentity {
+            SessionInitiator(it, ann.publicKey, bob.pairSecret(ann.publicKey)!!, 1, bob.device.hello)
+        }.firstMessage()
+        // A recorded message at the phone it was for, and at one it wasn't.
+        for ((phone, uses) in listOf(ann to 2, Phone("Carol") to 1)) {
+            val server = server()
+            val listening = launch { SessionListener(phone.device, phone).run(server) { it.close() } }
+            repeat(uses) { use ->
+                val connection = FramedConnection.connect(server.endpoint())
+                val start = System.nanoTime()
+                connection.send(recorded)
+                val answered = runCatching { connection.receive() }.isSuccess
+                val ms = (System.nanoTime() - start) / 1_000_000
+                assertEquals(phone === ann && use == 0, answered)
+                if (!answered) assertTrue("$ms ms", ms >= PeerConnection.REFUSAL_MS - 5)
+                connection.close()
+            }
+            listening.cancelAndJoin()
+        }
+    }
+
     /** Both ends of a session between the paired phones: Ann's, then Bob's. */
     private suspend fun CoroutineScope.connected(block: suspend (PeerConnection, PeerConnection) -> Unit) {
         pair(accept = true)
@@ -542,8 +566,8 @@ class LoopbackTest {
             bobSide.sendText(newMessageId(1), "no room", 1)
             bobSide.sendText(kept, "kept", 2)
             assertArrayEquals(kept, delivered.receive())
-            annSide.sendPreferences(refusesFiles = true)
-            annSide.sendPreferences(refusesFiles = false)
+            annSide.sendPreferences { true }
+            annSide.sendPreferences { false }
             assertEquals(listOf(true, false), List(2) { preferences.receive() })
             runs.forEach { it.cancelAndJoin() }
         }
@@ -645,6 +669,9 @@ class LoopbackTest {
         val offers = Channel<String>(Channel.UNLIMITED)
         val withdrawals = Channel<String>(Channel.UNLIMITED)
 
+        /** Runs before a file is recorded as whole. */
+        var onArrived: suspend () -> Unit = {}
+
         /** Status for new offers. */
         var newOffers = OfferStatus.ACCEPTED
 
@@ -653,6 +680,7 @@ class LoopbackTest {
                 .also { offers.send(offer.id.toHex()) }
 
         override suspend fun arrived(peer: ByteArray, id: ByteArray) {
+            onArrived()
             incoming.computeIfPresent(id.toHex()) { _, s -> StoredIncoming(s.name, s.size, s.hash, OfferStatus.COMPLETE) }
         }
 
@@ -675,11 +703,26 @@ class LoopbackTest {
     /** Free space on a pretend disk. */
     private var free = 1L shl 40
 
+    /** Runs once, on another thread, while Ann's free space is looked up for a file she is accepting. */
+    @Volatile private var whileAccepting: (() -> Unit)? = null
+
+    private fun freeSpace(): Long {
+        whileAccepting?.let {
+            whileAccepting = null
+            kotlin.concurrent.thread(block = it)
+            Thread.sleep(300)
+        }
+        return free
+    }
+
     private class Side(val spool: FileSpool, val ledger: Ledger = Ledger()) {
         val delivered = Channel<String>(Channel.UNLIMITED)
+        val texts = Channel<String>(Channel.UNLIMITED)
         val progress = ConcurrentLinkedQueue<Long>()
         lateinit var exchange: FileExchange
     }
+
+    private var bobSends: suspend (String) -> Unit = {}
 
     /** Ann and Bob connected, each with a file exchange over their own spool. */
     private suspend fun CoroutineScope.withFiles(block: suspend (ann: Side, bob: Side) -> Unit) {
@@ -687,7 +730,7 @@ class LoopbackTest {
         val transfers = CoroutineScope(coroutineContext + Job())
         try {
             connected { annSide, bobSide ->
-                val ann = Side(FileSpool(File(dir, "ann")) { free })
+                val ann = Side(FileSpool(File(dir, "ann")) { freeSpace() })
                 val bob = Side(FileSpool(File(dir, "bob")))
                 val runs = listOf(annSide to ann, bobSide to bob).map { (connection, side) ->
                     side.exchange = FileExchange(connection, side.spool, side.ledger, transfers) { _, bytes ->
@@ -699,12 +742,14 @@ class LoopbackTest {
                                 when (event) {
                                     is PeerEvent.File -> side.exchange.handle(event)
                                     is PeerEvent.Delivered -> event.messageIds.forEach { side.delivered.send(it.toHex()) }
-                                    is PeerEvent.TextReceived, is PeerEvent.Preferences -> Unit
+                                    is PeerEvent.TextReceived -> side.texts.send(event.body)
+                                    is PeerEvent.Preferences -> Unit
                                 }
                             }
                         }
                     }
                 }
+                bobSends = { bobSide.sendText(newMessageId(1), it, 1) }
                 block(ann, bob)
                 runs.forEach { it.cancelAndJoin() }
             }
@@ -926,6 +971,80 @@ class LoopbackTest {
             val last = bob.prepare(bytes, "last.bin")
             bob.exchange.offer(last)
             assertEquals(last.id.toHex(), bob.delivered.receive())
+        }
+    }
+
+    @Test
+    fun aFileBeingAcceptedIsRefusedWhenFilesAreTurnedOff() = test {
+        withFiles { ann, bob ->
+            whileAccepting = { runBlocking { runCatching { ann.exchange.refuseFiles() } } }
+            val offer = bob.prepare(bytes)
+            bob.exchange.offer(offer)
+            assertEquals(FileExchange.FILES_OFF, bob.ledger.failures.receive())
+            delay(300)
+            assertFalse(ann.spool.received(offer.id, offer.name).exists())
+            assertFalse(ann.spool.partial(offer.id).exists())
+        }
+    }
+
+    @Test
+    fun aConnectionEndingWhileAFileIsAcceptedKeepsNoRoom() = test {
+        withFiles { ann, bob ->
+            ann.ledger.newOffers = OfferStatus.AWAITING
+            val offer = bob.prepare(bytes)
+            bob.ledger.outgoing.clear() // Bob never sends it.
+            bob.exchange.offer(offer)
+            ann.ledger.offers.receive()
+            delay(200)
+            free = FileExchange.SPACE_MARGIN + bytes.size
+            whileAccepting = { ann.exchange.stopped() }
+            ann.exchange.approved(offer.id)
+            delay(300)
+            assertNotNull(ann.spool.reserve("another", bytes.size.toLong()))
+        }
+    }
+
+    @Test
+    fun checkingAFileDoesNotHoldUpTheConnection() = test {
+        withFiles { ann, bob ->
+            val checked = CompletableDeferred<Unit>()
+            ann.ledger.onArrived = { checked.await() }
+            val offer = bob.prepare(bytes)
+            bob.exchange.offer(offer)
+            while (ann.spool.partial(offer.id).length() < bytes.size && !ann.spool.received(offer.id, offer.name).exists()) delay(10)
+            delay(200)
+            bobSends("meanwhile")
+            assertEquals("meanwhile", withTimeout(3_000) { ann.texts.receive() })
+            // Only the text is acknowledged yet.
+            assertTrue(offer.id.toHex() != bob.delivered.receive())
+            assertNull(bob.delivered.tryReceive().getOrNull())
+            checked.complete(Unit)
+            assertEquals(offer.id.toHex(), bob.delivered.receive())
+        }
+    }
+
+    /** Whatever the moment, a deleted file leaves nothing behind and nothing stuck. */
+    @Test
+    fun deletingAFileWhileItIsChecked() = test {
+        withFiles { ann, bob ->
+            repeat(12) { round ->
+                val offer = bob.prepare(big, "big$round.bin")
+                // All here already, so only the check is left.
+                ann.spool.partial(offer.id).apply { parentFile!!.mkdirs() }.writeBytes(big)
+                ann.ledger.offers.tryReceive()
+                bob.exchange.offer(offer)
+                ann.ledger.offers.receive()
+                delay(round * 8L)
+                withTimeout(3_000) { ann.exchange.withdraw(offer.id) }
+                val whole = ann.ledger.incoming.getValue(offer.id.toHex()).status == OfferStatus.COMPLETE
+                assertEquals(whole, ann.spool.received(offer.id, offer.name).exists())
+                assertFalse(ann.spool.partial(offer.id).exists())
+            }
+            // Nothing is set aside any more, and the next file arrives.
+            free = FileExchange.SPACE_MARGIN + bytes.size
+            val next = bob.prepare(bytes, "next.bin")
+            bob.exchange.offer(next)
+            withTimeout(5_000) { while (bob.delivered.receive() != next.id.toHex()) Unit }
         }
     }
 

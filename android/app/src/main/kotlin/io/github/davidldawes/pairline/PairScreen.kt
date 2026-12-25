@@ -4,7 +4,6 @@ package io.github.davidldawes.pairline
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.Settings
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,7 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
-/** Pair by QR code. Leaving the screen cancels; success opens the new chat through [opened]. */
+/** Pair by QR code. [PairlineApp] cancels when the user leaves; success opens the new chat through [opened]. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PairScreen(
@@ -43,11 +42,6 @@ fun PairScreen(
     back: () -> Unit,
     opened: (String) -> Unit,
 ) {
-    val leave = {
-        model.cancelPairing()
-        back()
-    }
-    BackHandler(onBack = leave)
     state.justPaired?.let { peer ->
         LaunchedEffect(peer) {
             model.openedPaired()
@@ -55,7 +49,7 @@ fun PairScreen(
         }
     }
     Scaffold(
-        topBar = { TopAppBar(navigationIcon = { BackButton(leave) }, title = { Text("Pair a phone") }) },
+        topBar = { TopAppBar(navigationIcon = { BackButton(back) }, title = { Text("Pair a phone") }) },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         Column(
@@ -120,11 +114,11 @@ private fun PairingSteps(pairing: PairingState, model: Messenger, onScan: () -> 
             CancelButton(model)
         }
         is PairingState.Deciding -> {
-            Text("Pair with ${pairing.name}?")
+            Text("Does ${pairing.name} show this code too?")
             CheckCode(pairing.code)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { model.decide(true) }) { Text("Accept") }
-                OutlinedButton(onClick = { model.decide(false) }) { Text("Decline") }
+                Button(onClick = { model.decide(true) }) { Text("Yes, pair") }
+                OutlinedButton(onClick = { model.decide(false) }) { Text("No") }
             }
         }
         is PairingState.Comparing -> {

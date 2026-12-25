@@ -2,7 +2,6 @@
 package io.github.davidldawes.pairline.data
 
 import android.content.Context
-import android.util.AtomicFile
 import io.github.davidldawes.pairline.core.Identity
 import io.github.davidldawes.pairline.core.generateIdentity
 import io.github.davidldawes.pairline.core.identityFromPrivateKey
@@ -19,7 +18,7 @@ import java.io.IOException
 class IdentityStore(context: Context) {
     private val wrapper = KeyWrapper(context)
     private val dir = File(context.noBackupFilesDir, "identity").apply { mkdirs() }
-    private val file = AtomicFile(File(dir, "static.key${KeyWrapper.FILE_SUFFIX}"))
+    private val file = File(dir, "static.key${KeyWrapper.FILE_SUFFIX}")
 
     /**
      * The identity; wipe its private key after use. If it is missing while
@@ -28,8 +27,8 @@ class IdentityStore(context: Context) {
      */
     @Synchronized
     fun loadOrCreate(hasPairings: () -> Boolean): Identity {
-        if (file.baseFile.exists()) {
-            val key = wrapper.unwrap(file.readFully())
+        if (file.exists()) {
+            val key = wrapper.unwrap(file.readBytes())
             try {
                 return identityFromPrivateKey(key)
             } finally {
@@ -40,15 +39,7 @@ class IdentityStore(context: Context) {
             throw IOException("this phone's identity is missing. Unpair every phone here, then pair again")
         }
         val identity = generateIdentity()
-        val wrapped = wrapper.wrap(identity.privateKey)
-        val stream = file.startWrite()
-        try {
-            stream.write(wrapped)
-            file.finishWrite(stream)
-        } catch (e: IOException) {
-            file.failWrite(stream)
-            throw e
-        }
+        writeNew(file, wrapper.wrap(identity.privateKey))
         // Written by earlier versions.
         File(dir, "static.pub").delete()
         return identity

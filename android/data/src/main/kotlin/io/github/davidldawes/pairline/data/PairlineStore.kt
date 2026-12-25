@@ -3,7 +3,6 @@ package io.github.davidldawes.pairline.data
 
 import android.content.Context
 import android.database.SQLException
-import android.util.AtomicFile
 import android.util.Log
 import androidx.room3.Room
 import io.github.davidldawes.pairline.core.PeerStore
@@ -240,7 +239,8 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
     /**
      * Store a file [peer] offers, unless stored already, and return what is
      * stored. A new one is accepted if [peer]'s files are auto-accepted, and
-     * otherwise awaits the user. A failed one starts again.
+     * otherwise awaits the user. A failed one starts again. Null if files from
+     * [peer] are off, unless this one is whole, declined or deleted already.
      */
     suspend fun offeredFile(
         peer: ByteArray,
@@ -250,7 +250,7 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
         mimeType: String,
         hash: ByteArray,
         sentAtMs: Long,
-    ): StoredMessage = run { toStored(it.offeredFile(peer, messageId, name, sentAtMs, size, hash, mimeType)) }
+    ): StoredMessage? = run { it.offeredFile(peer, messageId, name, sentAtMs, size, hash, mimeType)?.let(::toStored) }
 
     /** An incoming file is complete and checked. */
     suspend fun fileArrived(peer: ByteArray, messageId: ByteArray) =
@@ -345,20 +345,11 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
         private fun loadOrCreateKey(context: Context, name: String): ByteArray {
             val wrapper = KeyWrapper(context)
             val dir = File(context.noBackupFilesDir, "keys").apply { mkdirs() }
-            val file = AtomicFile(File(dir, "$name.key${KeyWrapper.FILE_SUFFIX}"))
-            if (file.baseFile.exists()) return wrapper.unwrap(file.readFully())
+            val file = File(dir, "$name.key${KeyWrapper.FILE_SUFFIX}")
+            if (file.exists()) return wrapper.unwrap(file.readBytes())
             if (context.getDatabasePath(name).exists()) throw IOException("the database key is missing")
             val key = ByteArray(KEY_LEN).also(SecureRandom()::nextBytes)
-            // Before the file exists, which would look like one that needs the old Keystore key.
-            val wrapped = wrapper.wrap(key)
-            val stream = file.startWrite()
-            try {
-                stream.write(wrapped)
-                file.finishWrite(stream)
-            } catch (e: Exception) {
-                file.failWrite(stream)
-                throw e
-            }
+            writeNew(file, wrapper.wrap(key))
             return key
         }
 

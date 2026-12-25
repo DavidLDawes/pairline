@@ -141,7 +141,7 @@ The joiner sends `Envelope { pair_confirm: { codes_match } }` once its user has
 compared the codes. After `false` both sides stop and store nothing.
 
 The host sends one transport message, then closes. It accepts only when its own
-user has tapped Accept *and* the joiner confirmed; it may decline at any time.
+user has accepted *and* the joiner confirmed; it may decline at any time.
 
 - Accept: `Envelope { pair_decision: { accepted: true, pair_secret } }`, where
   `pair_secret` is 32 fresh random bytes from the host.
@@ -160,6 +160,11 @@ peer before sending the decision; if the connection ends before the decision
 can be sent, the host removes what it stored. Nothing tells the host that the
 joiner stored the peer, so a joiner that fails after reading the decision
 leaves the host alone paired; pairing again replaces it.
+
+With someone in the middle, each side's answer goes to them, so one user's No
+may never reach the other phone. Each phone is protected by its own user
+comparing the codes, and a user who says No is told to unpair the other phone
+if it says it is paired.
 
 Version 1 derived `pair_secret` from the handshake hash. Noise doesn't
 promise that the hash is secret, so version 2 has the host choose the secret
@@ -195,6 +200,10 @@ paired-peer table. It sends nothing and closes the connection if
 - the key is unknown,
 - the proof is wrong (compared in constant time), or
 - the number isn't higher than the highest it has accepted from this peer.
+
+It closes a refused connection at a multiple of 500 ms after message 1 arrived,
+because a message meant for another phone fails sooner than one meant for this
+phone, and the time would otherwise show which it was.
 
 Otherwise it stores the number, in the same step as the comparison, then sets
 the PSK and replies. Without this, anyone who had recorded a message 1 could
@@ -347,7 +356,9 @@ FileDone   ------------------------------>  checks length and hash, stores the f
   another `FileAccept` with what it holds.
 - **Done.** The receiver checks the length and the BLAKE3 hash, stores the
   file, and only then acknowledges `offer_id` with an `Ack`, like a text. An
-  offer for a file it already holds is acknowledged straight away.
+  offer for a file it already holds is acknowledged straight away. Checking a
+  big file takes a while, so the receiver goes on reading and answering
+  meanwhile.
 - **Waiting for the user.** A receiver may leave an offer unanswered while
   its user decides (files from that peer aren't auto-accepted). Nothing is
   sent until then. If the session ends first, the sender offers the file
