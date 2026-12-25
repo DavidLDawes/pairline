@@ -19,7 +19,7 @@ import java.io.IOException
 class IdentityStore(context: Context) {
     private val wrapper = KeyWrapper(context)
     private val dir = File(context.noBackupFilesDir, "identity").apply { mkdirs() }
-    private val file = AtomicFile(File(dir, "static.key.wrapped"))
+    private val file = AtomicFile(File(dir, "static.key${KeyWrapper.FILE_SUFFIX}"))
 
     /**
      * The identity; wipe its private key after use. If it is missing while

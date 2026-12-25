@@ -345,13 +345,15 @@ class PairlineStore internal constructor(context: Context, name: String) : PeerS
         private fun loadOrCreateKey(context: Context, name: String): ByteArray {
             val wrapper = KeyWrapper(context)
             val dir = File(context.noBackupFilesDir, "keys").apply { mkdirs() }
-            val file = AtomicFile(File(dir, "$name.key.wrapped"))
+            val file = AtomicFile(File(dir, "$name.key${KeyWrapper.FILE_SUFFIX}"))
             if (file.baseFile.exists()) return wrapper.unwrap(file.readFully())
             if (context.getDatabasePath(name).exists()) throw IOException("the database key is missing")
             val key = ByteArray(KEY_LEN).also(SecureRandom()::nextBytes)
+            // Before the file exists, which would look like one that needs the old Keystore key.
+            val wrapped = wrapper.wrap(key)
             val stream = file.startWrite()
             try {
-                stream.write(wrapper.wrap(key))
+                stream.write(wrapped)
                 file.finishWrite(stream)
             } catch (e: Exception) {
                 file.failWrite(stream)

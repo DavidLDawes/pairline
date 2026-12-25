@@ -113,6 +113,7 @@ Done:
 - Fuzzing: `session_payloads` ran 15 minutes on 2026-12-22 (121,950 runs, ASan) and 10 minutes on 2026-12-23 after session v3 (42,908 runs), with no findings.
 - Debug builds of the Rust core are optimised (`[profile.dev]` in `core/Cargo.toml`): unoptimised, UniFFI's byte-array copying and the crypto held a 40 MiB transfer to under 2 MiB/s over localhost; now about 34 MiB/s.
 - Small fixes (2026-12-23): a repeated offer keeps the first name; a received file's type comes from its extension (`FileTypes.kt`), not from the sender; adverts are looked up newest first, failed ones last, at most 256 remembered (`ResolveQueue`); notifications are told apart by device ID. Checked between two API 37.1 emulators: a notification opened its chat and cleared, a PNG previewed and opened. Not tried: the new lookup order with real adverts.
+- Keystore key (2026-12-25): `KeyWrapper` makes its key only on first use, before any `*.wrapped` file is stored, and never while reading; every wrapped blob needs that one key. New wrapped files must end in `KeyWrapper.FILE_SUFFIX`. Device tests pass on API 26 and 37.1, and on both an update kept the chats and a cleared app started and restarted with the same keys.
 
 Not yet verified:
 - Never run between two physical phones. One real phone has been tested: see "Real phone" and "Single-phone tests" above.
