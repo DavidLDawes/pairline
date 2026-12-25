@@ -94,7 +94,7 @@ Each install generates one long-term X25519 static key pair on first launch. Dev
 6. Both phones show a 6-digit check code and ask **"Does Bob's Pixel 9 show this code too?"** with Yes and No. This is the backstop against a bystander who photographed the QR, and against a swapped QR code that puts someone in the middle. The code depends on a random nonce from each side, and A commits to its own first, so nobody can search for a matching code. Both users have to agree.
 7. Once B's user has confirmed, A sends one encrypted accept-or-decline message. (A declines without waiting.) An acceptance carries `pair_secret`: 32 random bytes A generates when its user says Yes. B stores the peer only if A accepted, because a wrong secret fails only at A. Both then store peer key + pair secret + name, and close. `K` is erased whether or not the pairing worked. (Version 1 derived `pair_secret` from the handshake hash, which Noise doesn't promise is secret.)
 
-**The code only works while it is on screen.** Leaving the pairing screen in any way, or locking the phone, stops the host. The 2 minutes also count time asleep, which coroutine timeouts and `Instant` don't.
+**The code only works while it is on screen.** Leaving the pairing screen in any way, or locking the phone, stops the host. The screen is kept out of screenshots and recordings, and ignores taps while another app draws over them. The 2 minutes also count time asleep, which coroutine timeouts and `Instant` don't.
 
 **No code fallback.** A phone that can't scan can't pair. A replacement would need a full-length secret, not a short code; see [post-quantum.md](post-quantum.md).
 
