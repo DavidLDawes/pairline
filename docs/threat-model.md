@@ -42,7 +42,7 @@ Findings should name the goal they break.
 | --- | --- | --- |
 | **G1** | Only the two paired phones can read or change what they send | A1, A2 |
 | **G2** | A phone can't be impersonated without its private key and the `pair_secret` | A2, A8 |
-| **G3** | Pairing succeeds only with a phone that has the invite, is within its time and single use, and was accepted by both users. The two check codes differ if someone is in the middle, except by a one in a million chance they can't improve | A2, A3 |
+| **G3** | Pairing succeeds only with a phone that has the invite, is within its time and single use, and that this phone's user accepted. The two check codes differ if someone is in the middle, except by a one in a million chance they can't improve | A2, A3 |
 | **G4** | Recorded sessions stay secret if long-term keys are stolen later, and if X25519 alone or ML-KEM alone is broken | A1, A9 |
 | **G5** | Replayed, reordered or cut-off traffic never shows as a new message, drops a good session, or marks something delivered that wasn't stored | A2 |
 | **G6** | No input from the network, a QR code or a paired phone runs code, reads or writes files outside its place, corrupts the database, or leaves the app unable to start | A2, A4, A8 |
@@ -76,6 +76,9 @@ These need no finding unless they are worse than described.
 - A session's first message that was held back, and so never arrived, gets one
   reply when someone else delivers it later. They can't get in, but the reply
   shows which phone that is. Repeated messages get none.
+- With someone in the middle of a pairing, one user's No may never reach the
+  other phone. A user who accepts without comparing the codes can be paired with
+  whoever is in the middle. The user who said No is told what to do about it.
 - Anyone on the network can use up an invite by sending a bad first message,
   or block connections. Trying again costs a new code.
 - Names and identity keys sent before the PSK are protected by X25519 only, and

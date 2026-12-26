@@ -32,7 +32,7 @@ class NewPeer(val peerStatic: ByteArray, val pairSecret: ByteArray, val displayN
 class PairingAbandoned : IOException("the other phone stopped pairing")
 
 /** The joiner's user said that the check codes differ. */
-class CodesDiffer : IOException("the codes didn't match")
+class CodesDiffer(message: String = "the codes didn't match") : IOException(message)
 
 /** None of the addresses in the invite answered. */
 class HostUnreachable(cause: IOException) : IOException("couldn't reach the other phone", cause)
@@ -266,7 +266,8 @@ private suspend fun confirmAndSave(
         }
         if (matches != null) {
             connection.send(joiner.confirm(matches))
-            if (!matches) throw CodesDiffer()
+            // Someone in the middle could keep the answer from the host.
+            if (!matches) throw CodesDiffer("the codes didn't match. If the other phone says Paired, unpair it there")
             step(PairingStep.DECIDING)
         }
         val secret = joiner.readDecision(decision.await().getOrThrow()) ?: return@coroutineScope false

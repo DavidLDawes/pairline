@@ -296,7 +296,8 @@ internal interface PairlineDao {
      * Store an incoming file's offer unless it is stored already: accepted if
      * the peer's files are auto-accepted, otherwise awaiting the user. A
      * failed one, which the user accepted before, starts again; one refused
-     * while files were off is treated as new.
+     * while files were off is treated as new. Null, storing nothing, if the
+     * peer's files are off, unless this one has its final answer already.
      */
     @Transaction
     suspend fun offeredFile(
@@ -307,14 +308,17 @@ internal interface PairlineDao {
         size: Long,
         hash: ByteArray,
         mimeType: String,
-    ): MessageEntity {
+    ): MessageEntity? {
+        val known = message(peer, outgoing = false, messageId = messageId)
+        val settled = known?.fileSize != null && known.fileState in FileState.SETTLED
+        if (!settled && allowFilesIn(peer) != true) return null
         val state = if (autoAcceptFiles(peer) == true) FileState.PENDING else FileState.AWAITING
         addReceivedFile(peer, messageId, name, sentAtMs, size, hash, mimeType, state)
         val stored = message(peer, outgoing = false, messageId = messageId)!!
         if (stored.fileState == FileState.FAILED || stored.fileState == FileState.REFUSED) {
             val again = if (stored.fileState == FileState.FAILED) FileState.PENDING else state
             setFileState(peer, outgoing = false, messageId = messageId, state = again, error = null)
-            return message(peer, outgoing = false, messageId = messageId)!!
+            return message(peer, outgoing = false, messageId = messageId)
         }
         return stored
     }
@@ -370,6 +374,9 @@ object FileState {
     const val DECLINED = 4
     const val DELETED = 5
     const val REFUSED = 6
+
+    /** Those of an incoming file that offering it again doesn't change. */
+    internal val SETTLED = setOf(DONE, DECLINED, DELETED)
 }
 
 @Database(

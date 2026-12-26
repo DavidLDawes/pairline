@@ -170,9 +170,10 @@ pub struct Accepted {
 /// for this peer, it stores it and returns true, in one step. Pairing again
 /// sets the stored one back to 0.
 ///
-/// After any error the caller should close the socket without replying, so
-/// that a stranger, a peer with another secret ([`Error::UnknownPeer`]) and a
-/// repeat ([`Error::Replayed`]) all look the same from outside.
+/// After any error the caller should close the socket without replying, at a
+/// time that doesn't depend on how long this took: a message meant for another
+/// phone fails sooner than a repeat ([`Error::Replayed`]) or one with another
+/// secret ([`Error::UnknownPeer`]), and all should look the same from outside.
 pub fn respond(
     identity: &StaticKeypair,
     msg1: &[u8],
